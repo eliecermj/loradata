@@ -1,0 +1,24 @@
+# Despliegue en la Synology. Estructura en la NAS (la crea deploy/publicar-nas.ps1):
+#
+#   /volume1/docker/loradata/
+#     docker-compose.yml   ← este fichero
+#     .env                 ← PUID/PGID del usuario de la NAS
+#     config/              ← PERSISTENTE: config.yaml y data/ (base de datos y log)
+#     src/                 ← copia del repositorio LoraData (se sustituye en cada actualización)
+#
+# Arranque:  sudo docker-compose up -d --build      Logs:  sudo docker logs -f loradata
+services:
+  loradata:
+    build:
+      context: ./src
+      dockerfile: deploy/Dockerfile
+    image: loradata:latest
+    container_name: loradata
+    # Red del host: la web ve la IP real de quien se conecta (solo se admite la red local).
+    network_mode: host
+    restart: unless-stopped
+    user: "${PUID:-1026}:${PGID:-100}"
+    environment:
+      TZ: Europe/Madrid
+    volumes:
+      - ./config:/config

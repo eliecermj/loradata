@@ -1,0 +1,129 @@
+"""Web: chat de los canales y mensajes directos, lista de nodos y estado de la conexión."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ipaddress
+import json
+import logging
+import re
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .config import AppConfig
+from .radio import Radio, SendError
+from .store import Store
+
+log = logging.getLogger("loradata.web")
+STATIC = Path(__file__).parent / "static"
+CONV_RE = re.compile(r"^(ch|dm):\d+$")
+
+
+class SendBody(BaseModel):
+    conv: str = Field(pattern=CONV_RE.pattern)
+    text: str = Field(min_length=1, max_length=1000)
+    reply_id: int | None = None
+
+
+class ReadBody(BaseModel):
+    last_id: int = Field(ge=0)
+
+
+def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = True) -> FastAPI:
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        if background:
+            await radio.start()
+        yield
+        if background:
+            await radio.stop()
+
+    app = FastAPI(title="LoraData", docs_url="/api/docs", redoc_url=None, lifespan=lifespan)
+    nets = [ipaddress.ip_network(n, strict=False) for n in cfg.web.allowed_networks]
+
+    @app.middleware("http")
+    async def only_local(request: Request, call_next):
+        host = request.client.host if request.client else None
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.version == 6 and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            allowed = any(ip in n for n in nets)
+        except (TypeError, ValueError):
+            allowed = host == "testclient"
+        if not allowed:
+            log.warning("Petición rechazada desde %s (fuera de la red local)", host)
+            return JSONResponse({"detail": "Solo accesible desde la red local"}, status_code=403)
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/status")
+    async def status():
+        return {**radio.status(), **store.counts()}
+
+    @app.get("/api/nodes")
+    async def nodes():
+        return store.nodes()
+
+    @app.get("/api/conversations")
+    async def conversations():
+        return store.conversations()
+
+    @app.get("/api/messages")
+    async def messages(conv: str, before_id: int | None = None, limit: int = 100):
+        if not CONV_RE.match(conv):
+            raise HTTPException(400, "Conversación no válida")
+        return store.messages(conv, before_id, max(1, min(limit, 500)))
+
+    @app.post("/api/conversations/{conv}/read")
+    async def mark_read(conv: str, body: ReadBody):
+        if not CONV_RE.match(conv):
+            raise HTTPException(400, "Conversación no válida")
+        store.mark_read(conv, body.last_id)
+        return {"ok": True}
+
+    @app.post("/api/send")
+    async def send(body: SendBody):
+        try:
+            return await radio.send_text(body.conv, body.text, body.reply_id)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.get("/api/events")
+    async def events(request: Request):
+        """Eventos en vivo (Server-Sent Events): status, message, node, nodes."""
+        q = radio.subscribe()
+
+        async def gen():
+            try:
+                yield "retry: 3000\n\n"
+                yield f"event: status\ndata: {json.dumps({**radio.status(), **store.counts()})}\n\n"
+                while True:
+                    try:
+                        kind, data = await asyncio.wait_for(q.get(), 20)
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            return
+                        yield ": ping\n\n"
+                        continue
+                    yield f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            finally:
+                radio.unsubscribe(q)
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    return app

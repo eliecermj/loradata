@@ -1,0 +1,389 @@
+"""Conexión con el nodo Meshtastic por la API TCP (puerto 4403).
+
+La librería `meshtastic` trabaja con hilos y avisa por pypubsub; aquí se pasa todo al bucle de asyncio para
+que la base de datos y la web solo se toquen desde un sitio. La conexión se vigila y se rehace sola si el nodo
+se reinicia, cambia de WiFi o deja de enviar paquetes.
+
+El nodo solo admite un cliente TCP a la vez: mientras LoraData esté conectado, la app del móvil por WiFi o el
+cliente web del propio nodo le quitarán la conexión (y LoraData la recuperará al poco).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import time
+from collections.abc import Callable
+from typing import Any
+
+from .config import AppConfig
+from .store import BROADCAST, Store, conv_for
+
+log = logging.getLogger("loradata.radio")
+
+ROLES = {1: "primary", 2: "secondary"}
+
+
+class SendError(Exception):
+    """No se puede enviar (sin conexión, texto demasiado largo, canal inexistente…)."""
+
+
+def node_id(num: int) -> str:
+    return f"!{num:08x}"
+
+
+def _hops(p: dict) -> int | None:
+    start, limit = p.get("hopStart"), p.get("hopLimit")
+    if start is None or limit is None:
+        return None
+    return max(0, int(start) - int(limit))
+
+
+def _pos_fields(pos: dict) -> dict[str, Any]:
+    """Campos de posición de un nodo. Sin coordenadas (o en 0,0) no se toca la posición guardada."""
+    lat, lon = pos.get("latitude"), pos.get("longitude")
+    if lat is None or lon is None or (abs(lat) < 1e-6 and abs(lon) < 1e-6):
+        return {}
+    bits = pos.get("precisionBits")
+    return {"lat": lat, "lon": lon, "alt": pos.get("altitude"), "pos_time": pos.get("time"),
+            "pos_precision": int(bits) if bits else None}
+
+
+def _preset_name(iface) -> str | None:
+    """Nombre del preset de radio (LongFast, MediumFast…), que es el nombre del canal primario si no tiene otro."""
+    try:
+        from meshtastic.protobuf import config_pb2
+        lora = iface.localNode.localConfig.lora
+        if not lora.use_preset:
+            return None
+        name = config_pb2.Config.LoRaConfig.ModemPreset.Name(lora.modem_preset)
+        return "".join(w.capitalize() for w in name.split("_"))
+    except Exception:
+        return None
+
+
+def _default_factory(cfg: AppConfig) -> Callable[[], Any]:
+    def make():
+        from meshtastic.tcp_interface import TCPInterface
+        return TCPInterface(cfg.node.host, portNumber=cfg.node.port, timeout=int(cfg.node.connect_timeout_s))
+    return make
+
+
+class Radio:
+    def __init__(self, cfg: AppConfig, store: Store, factory: Callable[[], Any] | None = None):
+        self.cfg = cfg
+        self.store = store
+        self.factory = factory or _default_factory(cfg)
+        self.iface: Any = None
+        self.my_num: int | None = None
+        self.channels: list[dict[str, Any]] = []
+        self.firmware: str | None = None
+        self.connected_since: float | None = None
+        self.last_rx: float | None = None           # epoch del último paquete recibido
+        self.last_error: str | None = None
+        self.state = "stopped"                      # stopped / connecting / connected / waiting
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lost = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        self._listeners: set[asyncio.Queue] = set()
+        self._early_routing: dict[int, tuple[float, dict]] = {}  # confirmaciones que llegan antes de guardar el envío
+        # lo último conocido del nodo, para que la web lo muestre aunque no haya conexión
+        with contextlib.suppress(Exception):
+            self.channels = json.loads(store.kv_get("channels") or "[]")
+            mn = store.kv_get("my_num")
+            self.my_num = int(mn) if mn else None
+
+    # ---- ciclo de vida -------------------------------------------------------------
+    async def start(self) -> None:
+        from pubsub import pub
+        self._loop = asyncio.get_running_loop()
+        pub.subscribe(self._on_receive, "meshtastic.receive")
+        pub.subscribe(self._on_lost, "meshtastic.connection.lost")
+        self._task = asyncio.create_task(self._supervise(), name="radio")
+
+    async def stop(self) -> None:
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+        await self._close()
+        with contextlib.suppress(Exception):
+            from pubsub import pub
+            pub.unsubscribe(self._on_receive, "meshtastic.receive")
+            pub.unsubscribe(self._on_lost, "meshtastic.connection.lost")
+        self.state = "stopped"
+
+    async def _close(self) -> None:
+        iface, self.iface = self.iface, None
+        if iface is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.to_thread(iface.close), 15)
+        if self.connected_since:
+            self.connected_since = None
+            self._emit("status", self.status())
+
+    async def _supervise(self) -> None:
+        delay = self.cfg.node.retry_min_s
+        while True:
+            self.state = "connecting"
+            self._emit("status", self.status())
+            log.info("Conectando con el nodo %s:%s…", self.cfg.node.host, self.cfg.node.port)
+            self._lost.clear()
+            try:
+                iface = await asyncio.to_thread(self.factory)
+            except Exception as e:
+                self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                log.warning("No se puede conectar con el nodo: %s. Reintento en %.0f s", self.last_error, delay)
+            else:
+                self.iface = iface
+                self.last_error = None
+                self._on_connected(iface)
+                delay = self.cfg.node.retry_min_s
+                await self._watch()
+                await self._close()
+            self.state = "waiting"
+            self._emit("status", self.status())
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, self.cfg.node.retry_max_s)
+
+    async def _watch(self) -> None:
+        """Espera a que se pierda la conexión o a que el nodo deje de enviar paquetes."""
+        idle = self.cfg.node.idle_reconnect_s
+        while True:
+            try:
+                await asyncio.wait_for(self._lost.wait(), 30)
+                self.last_error = "el nodo cerró la conexión"
+                log.warning("Conexión con el nodo perdida")
+                return
+            except TimeoutError:
+                pass
+            if self.last_rx and time.time() - self.last_rx > idle:
+                self.last_error = f"sin paquetes desde hace {idle:.0f} s"
+                log.warning("Sin paquetes del nodo desde hace %.0f s: se reconecta", idle)
+                return
+
+    def _on_connected(self, iface) -> None:
+        self.state = "connected"
+        self.connected_since = self.last_rx = time.time()
+        self.my_num = iface.myInfo.my_node_num if iface.myInfo else None
+        self.firmware = getattr(getattr(iface, "metadata", None), "firmware_version", None) or None
+        preset = _preset_name(iface)
+        chans = []
+        for ch in getattr(iface.localNode, "channels", None) or []:
+            role = ROLES.get(int(ch.role))
+            if not role:
+                continue
+            name = ch.settings.name or (preset if role == "primary" else "") or f"Canal {ch.index}"
+            chans.append({"index": int(ch.index), "name": name, "role": role})
+        self.channels = chans
+        self.store.kv_set("channels", json.dumps(chans, ensure_ascii=False))
+        if self.my_num is not None:
+            self.store.kv_set("my_num", str(self.my_num))
+        n = 0
+        for info in (iface.nodes or {}).values():
+            self._update_node_from_db(info)
+            n += 1
+        me = self.store.node(self.my_num) if self.my_num is not None else None
+        log.info("Conectado con %s (%s, firmware %s): %d canales, %d nodos conocidos",
+                 (me or {}).get("long_name") or "?", node_id(self.my_num or 0), self.firmware,
+                 len(chans), n)
+        self._emit("status", self.status())
+        self._emit("nodes", None)
+
+    def _update_node_from_db(self, info: dict) -> None:
+        num = info.get("num")
+        if num is None:
+            return
+        user = info.get("user") or {}
+        pos = info.get("position") or {}
+        dm = info.get("deviceMetrics") or {}
+        self.store.upsert_node(
+            int(num), id=user.get("id") or node_id(int(num)), long_name=user.get("longName"),
+            short_name=user.get("shortName"), hw_model=user.get("hwModel"), role=user.get("role"),
+            has_key=1 if user.get("publicKey") else None,
+            **_pos_fields(pos),
+            battery=dm.get("batteryLevel"), voltage=dm.get("voltage"), ch_util=dm.get("channelUtilization"),
+            air_util=dm.get("airUtilTx"), uptime=dm.get("uptimeSeconds"),
+            snr=info.get("snr"), hops=info.get("hopsAway"), last_heard=info.get("lastHeard"),
+            favorite=1 if info.get("isFavorite") else None)
+
+    # ---- eventos desde los hilos de la librería -----------------------------------
+    def _on_receive(self, packet, interface=None) -> None:
+        if self._loop and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._safe_handle, packet)
+
+    def _on_lost(self, interface=None) -> None:
+        if interface is not None and interface is not self.iface:
+            return   # aviso de una conexión anterior ya cerrada
+        if self._loop and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._lost.set)
+
+    def _safe_handle(self, packet: dict) -> None:
+        try:
+            self.handle_packet(packet)
+        except Exception:
+            log.exception("Error procesando un paquete")
+
+    # ---- paquetes ------------------------------------------------------------------
+    def handle_packet(self, p: dict) -> None:
+        now = time.time()
+        self.last_rx = now
+        frm = p.get("from")
+        if frm is None:
+            return
+        frm = int(frm)
+        to = int(p.get("to", BROADCAST))
+        d = p.get("decoded") or {}
+        port = d.get("portnum")
+        heard = int(p.get("rxTime") or now)
+        hops = _hops(p)
+        fields: dict[str, Any] = {"id": node_id(frm), "last_heard": heard}
+        if not p.get("viaMqtt"):
+            fields.update(snr=p.get("rxSnr"), rssi=p.get("rxRssi"), hops=hops)
+
+        if port == "NODEINFO_APP":
+            u = d.get("user") or {}
+            fields.update(long_name=u.get("longName"), short_name=u.get("shortName"), hw_model=u.get("hwModel"),
+                          role=u.get("role"), has_key=1 if u.get("publicKey") else None)
+        elif port == "POSITION_APP":
+            pos = d.get("position") or {}
+            fields.update(_pos_fields(pos))
+        elif port == "TELEMETRY_APP":
+            dm = (d.get("telemetry") or {}).get("deviceMetrics") or {}
+            fields.update(battery=dm.get("batteryLevel"), voltage=dm.get("voltage"),
+                          ch_util=dm.get("channelUtilization"), air_util=dm.get("airUtilTx"),
+                          uptime=dm.get("uptimeSeconds"))
+        if frm != self.my_num or port in ("NODEINFO_APP", "POSITION_APP", "TELEMETRY_APP"):
+            self.store.upsert_node(frm, **fields)
+            self._emit("node", self.store.node(frm))
+            if frm == self.my_num and port == "POSITION_APP":
+                self._emit("status", self.status())   # cambia la posición desde la que se miden las distancias
+
+        if port == "TEXT_MESSAGE_APP" and d.get("text") is not None:
+            self._on_text(p, frm, to, d, hops)
+        elif port == "ROUTING_APP" and d.get("requestId") is not None:
+            self._on_routing(p, frm, d)
+
+    def _on_text(self, p: dict, frm: int, to: int, d: dict, hops: int | None) -> None:
+        ch = int(p.get("channel") or 0)
+        row = self.store.add_message(
+            packet_id=p.get("id"), ts=int(p.get("rxTime") or time.time()), from_num=frm, to_num=to, channel=ch,
+            conv=conv_for(frm, to, ch, self.my_num), direction="in", text=d["text"],
+            snr=p.get("rxSnr"), rssi=p.get("rxRssi"), hops=hops, reply_id=d.get("replyId"),
+            emoji=1 if d.get("emoji") else None, via_mqtt=1 if p.get("viaMqtt") else None)
+        if row:
+            log.info("Mensaje en %s de %s: %s", row["conv"], node_id(frm), " ".join(row["text"].split())[:80])
+            self._emit("message", row)
+
+    def _on_routing(self, p: dict, frm: int, d: dict) -> None:
+        req = int(d["requestId"])
+        msg = self.store.outgoing(req, self.my_num)
+        if msg is None:
+            self._early_routing[req] = (time.time(), p)
+            cutoff = time.time() - 120
+            for k in [k for k, (t, _) in self._early_routing.items() if t < cutoff]:
+                del self._early_routing[k]
+            return
+        self._apply_routing(msg, frm, d)
+
+    def _apply_routing(self, msg: dict, frm: int, d: dict) -> None:
+        reason = (d.get("routing") or {}).get("errorReason", "NONE")
+        if msg["status"] == "delivered":
+            return
+        if reason == "NONE":
+            if msg["to_num"] != BROADCAST and frm == msg["to_num"]:
+                status, err = "delivered", None    # confirmación del destinatario
+            else:
+                if msg["status"] == "relayed":
+                    return
+                status, err = "relayed", None      # otro nodo lo ha repetido (o lo ha aceptado nuestro nodo)
+        else:
+            status, err = "failed", reason
+        row = self.store.set_status(msg["id"], status, err)
+        self._emit("message", row)
+
+    # ---- envío ---------------------------------------------------------------------
+    async def send_text(self, conv: str, text: str, reply_id: int | None = None) -> dict:
+        text = (text or "").strip()
+        if not text:
+            raise SendError("El mensaje está vacío")
+        n = len(text.encode("utf-8"))
+        if n > self.cfg.messages.max_bytes:
+            raise SendError(f"El mensaje ocupa {n} bytes; el máximo es {self.cfg.messages.max_bytes}")
+        if self.iface is None or self.state != "connected":
+            raise SendError("No hay conexión con el nodo")
+        kind, _, val = conv.partition(":")
+        try:
+            num = int(val)
+        except ValueError:
+            raise SendError(f"Conversación no válida: {conv}") from None
+        if kind == "ch":
+            if num not in {c["index"] for c in self.channels}:
+                raise SendError(f"El canal {num} no existe en el nodo")
+            dest, ch = BROADCAST, num
+        elif kind == "dm":
+            if num in (BROADCAST, self.my_num):
+                raise SendError("Destino no válido")
+            dest, ch = num, 0
+        else:
+            raise SendError(f"Conversación no válida: {conv}")
+        iface = self.iface
+        try:
+            pkt = await asyncio.to_thread(
+                iface.sendText, text, destinationId=dest, wantAck=self.cfg.messages.want_ack, channelIndex=ch,
+                replyId=reply_id, hopLimit=self.cfg.messages.hop_limit)
+        except Exception as e:
+            log.warning("Error enviando a %s: %s", conv, e)
+            raise SendError(f"El nodo no ha aceptado el mensaje: {e}") from e
+        row = self.store.add_message(
+            packet_id=int(pkt.id), ts=int(time.time()), from_num=self.my_num or 0, to_num=dest, channel=ch,
+            conv=conv, direction="out", text=text, status="pending" if self.cfg.messages.want_ack else "relayed",
+            reply_id=reply_id)
+        log.info("Enviado a %s (paquete %s): %s", conv, pkt.id, " ".join(text.split())[:80])
+        self._emit("message", row)
+        early = self._early_routing.pop(int(pkt.id), None)
+        if early:
+            ep = early[1]
+            self._apply_routing(row, int(ep.get("from", 0)), ep.get("decoded") or {})
+            row = self.store.outgoing(int(pkt.id), self.my_num) or row
+        return row
+
+    # ---- estado y eventos para la web ---------------------------------------------
+    def status(self) -> dict[str, Any]:
+        me = self.store.node(self.my_num) if self.my_num is not None else None
+        return {
+            "state": self.state, "connected": self.state == "connected",
+            "host": self.cfg.node.host, "port": self.cfg.node.port,
+            "since": self.connected_since, "last_rx": self.last_rx, "error": self.last_error,
+            "firmware": self.firmware, "channels": self.channels, "home": self.home(me), "max_bytes": self.cfg.messages.max_bytes,
+            "me": {"num": self.my_num, "id": node_id(self.my_num) if self.my_num is not None else None,
+                   "long_name": (me or {}).get("long_name"), "short_name": (me or {}).get("short_name")},
+        }
+
+    def home(self, me: dict | None = None) -> dict[str, Any] | None:
+        """Posición desde la que se miden las distancias: la del nodo local o, si no tiene, la de config.yaml."""
+        if me is None and self.my_num is not None:
+            me = self.store.node(self.my_num)
+        if me and me.get("lat") is not None and me.get("lon") is not None:
+            return {"lat": me["lat"], "lon": me["lon"], "source": "node"}
+        n = self.cfg.node
+        if n.home_lat is not None and n.home_lon is not None:
+            return {"lat": n.home_lat, "lon": n.home_lon, "source": "config"}
+        return None
+
+    def subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=500)
+        self._listeners.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        self._listeners.discard(q)
+
+    def _emit(self, kind: str, data: Any) -> None:
+        for q in list(self._listeners):
+            try:
+                q.put_nowait((kind, data))
+            except asyncio.QueueFull:
+                pass   # cliente lento: se le pierde algún evento; al reconectar recarga todo

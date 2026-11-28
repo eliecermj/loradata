@@ -1,0 +1,236 @@
+import asyncio
+import time
+from types import SimpleNamespace as NS
+
+import pytest
+from fastapi.testclient import TestClient
+
+from loradata.config import AppConfig
+from loradata.radio import Radio, SendError
+from loradata.store import BROADCAST, Store
+from loradata.web import create_app
+
+ME = 0xA35C50E8
+PEER = 0x9EA1B070
+
+
+class FakeIface:
+    def __init__(self):
+        self.myInfo = NS(my_node_num=ME)
+        self.metadata = NS(firmware_version="2.7.26")
+        ch = lambda i, role, name: NS(index=i, role=role, settings=NS(name=name))
+        self.localNode = NS(
+            channels=[ch(0, 1, ""), ch(1, 2, "Iberia"), ch(2, 0, "")],
+            localConfig=NS(lora=NS(use_preset=True, modem_preset=0)))
+        self.nodes = {
+            "!a35c50e8": {"num": ME, "user": {"id": "!a35c50e8", "longName": "Casa", "shortName": "CASA",
+                                               "hwModel": "HELTEC_V4", "publicKey": "x"}},
+            "!9ea1b070": {"num": PEER, "user": {"id": "!9ea1b070", "longName": "San Juan", "shortName": "b070",
+                                                 "hwModel": "HELTEC_V3"}, "snr": -7.0, "hopsAway": 2,
+                          "lastHeard": 1795898000, "deviceMetrics": {"batteryLevel": 80}},
+        }
+        self.sent = []
+        self.closed = False
+
+    def sendText(self, text, **kw):
+        self.sent.append((text, kw))
+        return NS(id=1000 + len(self.sent))
+
+    def close(self):
+        self.closed = True
+
+
+def make(tmp_path=None):
+    cfg = AppConfig()
+    store = Store(":memory:")
+    fake = FakeIface()
+    radio = Radio(cfg, store, factory=lambda: fake)
+    radio.iface = fake
+    radio._on_connected(fake)
+    return radio, store, fake
+
+
+def text_pkt(frm, to, text, pid, channel=0, **kw):
+    p = {"from": frm, "to": to, "id": pid, "rxTime": int(time.time()), "rxSnr": -3.5, "rxRssi": -110,
+         "hopStart": 3, "hopLimit": 1, "decoded": {"portnum": "TEXT_MESSAGE_APP", "text": text, **kw}}
+    if channel:
+        p["channel"] = channel
+    return p
+
+
+def routing_pkt(frm, request_id, reason=None):
+    r = {} if reason is None else {"errorReason": reason}
+    return {"from": frm, "to": ME, "id": 9, "decoded": {"portnum": "ROUTING_APP", "requestId": request_id, "routing": r}}
+
+
+def test_connect_loads_channels_and_nodes():
+    radio, store, _ = make()
+    assert radio.channels == [{"index": 0, "name": "LongFast", "role": "primary"},
+                              {"index": 1, "name": "Iberia", "role": "secondary"}]
+    st = radio.status()
+    assert st["connected"] and st["me"]["long_name"] == "Casa" and st["me"]["id"] == "!a35c50e8"
+    peer = store.node(PEER)
+    assert peer["long_name"] == "San Juan" and peer["hops"] == 2 and peer["battery"] == 80
+    assert store.node(ME)["has_key"] == 1
+
+
+def test_incoming_channel_and_dm_messages():
+    radio, store, _ = make()
+    radio.handle_packet(text_pkt(PEER, BROADCAST, "hola Iberia", 1, channel=1))
+    radio.handle_packet(text_pkt(PEER, BROADCAST, "hola Iberia", 1, channel=1))   # repetido: se ignora
+    radio.handle_packet(text_pkt(PEER, ME, "solo para ti", 2))
+    ch = store.messages("ch:1")
+    assert [m["text"] for m in ch] == ["hola Iberia"]
+    assert ch[0]["hops"] == 2 and ch[0]["direction"] == "in"
+    dm = store.messages(f"dm:{PEER}")
+    assert [m["text"] for m in dm] == ["solo para ti"]
+    convs = {c["conv"]: c for c in store.conversations()}
+    assert convs["ch:1"]["unread"] == 1 and convs[f"dm:{PEER}"]["unread"] == 1
+    store.mark_read("ch:1", ch[0]["id"])
+    assert {c["conv"]: c for c in store.conversations()}["ch:1"]["unread"] == 0
+
+
+def test_packets_update_nodes():
+    radio, store, _ = make()
+    new = 0x064916C9
+    radio.handle_packet({"from": new, "to": BROADCAST, "id": 5, "rxSnr": -3.75, "hopStart": 3, "hopLimit": 3,
+                         "decoded": {"portnum": "TELEMETRY_APP", "telemetry": {"deviceMetrics": {
+                             "batteryLevel": 100, "voltage": 4.19, "channelUtilization": 27.0}}}})
+    radio.handle_packet({"from": new, "to": BROADCAST, "id": 6, "decoded": {"portnum": "NODEINFO_APP", "user": {
+        "id": "!064916c9", "longName": "Nuevo", "shortName": "NUEV", "hwModel": "RAK4631"}}})
+    radio.handle_packet({"from": new, "to": BROADCAST, "id": 7, "decoded": {"portnum": "POSITION_APP", "position": {
+        "latitude": 39.03, "longitude": -1.86, "altitude": 681}}})
+    n = store.node(new)
+    assert (n["long_name"], n["hw_model"], n["battery"], n["hops"], n["lat"]) == ("Nuevo", "RAK4631", 100, 0, 39.03)
+    assert n["snr"] == -3.75   # el paquete sin rxSnr no borra el valor anterior
+
+
+async def test_send_channel_and_ack_states():
+    radio, store, fake = make()
+    row = await radio.send_text("ch:1", "  hola a todos ")
+    assert fake.sent[0][0] == "hola a todos"
+    assert fake.sent[0][1]["destinationId"] == BROADCAST and fake.sent[0][1]["channelIndex"] == 1
+    assert fake.sent[0][1]["wantAck"] is True
+    assert row["status"] == "pending" and row["conv"] == "ch:1" and row["direction"] == "out"
+    radio.handle_packet(routing_pkt(ME, row["packet_id"]))            # confirmación implícita
+    assert store.messages("ch:1")[-1]["status"] == "relayed"
+
+
+async def test_send_dm_delivered_and_failed():
+    radio, store, fake = make()
+    a = await radio.send_text(f"dm:{PEER}", "¿me oyes?")
+    assert fake.sent[0][1]["destinationId"] == PEER
+    radio.handle_packet(routing_pkt(ME, a["packet_id"]))               # un vecino lo repite
+    assert store.outgoing(a["packet_id"], ME)["status"] == "relayed"
+    radio.handle_packet(routing_pkt(PEER, a["packet_id"]))             # el destinatario confirma
+    assert store.outgoing(a["packet_id"], ME)["status"] == "delivered"
+    radio.handle_packet(routing_pkt(ME, a["packet_id"], "MAX_RETRANSMIT"))  # ya entregado: no cambia
+    assert store.outgoing(a["packet_id"], ME)["status"] == "delivered"
+    b = await radio.send_text(f"dm:{PEER}", "otro")
+    radio.handle_packet(routing_pkt(ME, b["packet_id"], "MAX_RETRANSMIT"))
+    m = store.outgoing(b["packet_id"], ME)
+    assert (m["status"], m["error"]) == ("failed", "MAX_RETRANSMIT")
+    assert [x["text"] for x in store.messages(f"dm:{PEER}")] == ["¿me oyes?", "otro"]
+
+
+async def test_ack_arriving_before_message_is_saved():
+    radio, store, fake = make()
+    radio.handle_packet(routing_pkt(PEER, 1001))   # el próximo envío tendrá id 1001
+    row = await radio.send_text(f"dm:{PEER}", "rápido")
+    assert row["packet_id"] == 1001 and row["status"] == "delivered"
+
+
+async def test_send_validation():
+    radio, store, fake = make()
+    with pytest.raises(SendError, match="vacío"):
+        await radio.send_text("ch:0", "   ")
+    with pytest.raises(SendError, match="bytes"):
+        await radio.send_text("ch:0", "ñ" * 101)        # 202 bytes
+    with pytest.raises(SendError, match="no existe"):
+        await radio.send_text("ch:2", "hola")           # canal desactivado
+    with pytest.raises(SendError, match="no válido"):
+        await radio.send_text(f"dm:{ME}", "a mí mismo")
+    radio.state = "waiting"
+    with pytest.raises(SendError, match="conexión"):
+        await radio.send_text("ch:0", "hola")
+    assert fake.sent == []
+
+
+async def test_supervisor_reconnects_after_lost(monkeypatch):
+    cfg = AppConfig()
+    cfg.node.retry_min_s = 1
+    store = Store(":memory:")
+    made = []
+
+    def factory():
+        if len(made) == 1:
+            made.append(None)
+            raise ConnectionRefusedError("rechazada")
+        f = FakeIface()
+        made.append(f)
+        return f
+
+    radio = Radio(cfg, store, factory=factory)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr("loradata.radio.asyncio.sleep", lambda s: real_sleep(0))
+    await radio.start()
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if radio.state == "connected":
+            break
+    assert radio.state == "connected" and radio.iface is made[0]
+    radio._on_lost(made[0])
+    for _ in range(300):
+        await asyncio.sleep(0.01)
+        if len(made) >= 3 and radio.state == "connected":
+            break
+    assert made[0].closed and radio.iface is made[2] and radio.state == "connected"
+    await radio.stop()
+
+
+def test_web_api():
+    radio, store, fake = make()
+    radio.handle_packet(text_pkt(PEER, BROADCAST, "hola", 1))
+    app = create_app(radio.cfg, store, radio, background=False)
+    with TestClient(app) as c:
+        st = c.get("/api/status").json()
+        assert st["connected"] and st["messages"] == 1 and st["nodes"] == 2
+        assert {n["num"] for n in c.get("/api/nodes").json()} == {ME, PEER}
+        assert c.get("/api/messages", params={"conv": "ch:0"}).json()[0]["text"] == "hola"
+        assert c.get("/api/messages", params={"conv": "x"}).status_code == 400
+        r = c.post("/api/send", json={"conv": "ch:0", "text": "respuesta", "reply_id": 1})
+        assert r.status_code == 200 and r.json()["reply_id"] == 1
+        assert fake.sent[0][1]["replyId"] == 1
+        assert c.post("/api/send", json={"conv": "ch:7", "text": "x"}).status_code == 409
+        last = c.get("/api/conversations").json()[0]
+        assert last["unread"] == 1
+        c.post("/api/conversations/ch:0/read", json={"last_id": last["last_id"]})
+        assert c.get("/api/conversations").json()[0]["unread"] == 0
+        assert c.get("/").status_code == 200
+
+
+def test_positions_precision_and_home():
+    radio, store, _ = make()
+    assert radio.status()["home"] is None                       # el nodo local aún no tiene posición
+    radio.cfg.node.home_lat, radio.cfg.node.home_lon = 40.0, -3.0
+    assert radio.status()["home"] == {"lat": 40.0, "lon": -3.0, "source": "config"}
+    radio.handle_packet({"from": ME, "to": BROADCAST, "id": 1, "decoded": {"portnum": "POSITION_APP", "position": {
+        "latitude": 40.3184, "longitude": -3.7893, "altitude": 684}}})
+    assert radio.status()["home"] == {"lat": 40.3184, "lon": -3.7893, "source": "node"}
+    radio.handle_packet({"from": PEER, "to": BROADCAST, "id": 2, "decoded": {"portnum": "POSITION_APP", "position": {
+        "latitude": 39.03, "longitude": -1.86, "precisionBits": 13}}})
+    radio.handle_packet({"from": PEER, "to": BROADCAST, "id": 3, "decoded": {"portnum": "POSITION_APP", "position": {}}})
+    n = store.node(PEER)
+    assert (n["lat"], n["lon"], n["pos_precision"]) == (39.03, -1.86, 13)   # la posición vacía no la borra
+
+
+def test_old_database_gets_new_column(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE nodes (num INTEGER PRIMARY KEY, id TEXT, lat REAL, lon REAL)")
+    con.commit()
+    con.close()
+    Store(db).close()
+    cols = {r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(nodes)")}
+    assert "pos_precision" in cols

@@ -1,0 +1,27 @@
+# LoraData: web local para una malla Meshtastic. Copia este fichero a config.yaml.
+timezone: "Europe/Madrid"
+
+node:
+  # Nodo Meshtastic con WiFi activado (API TCP). Conviene fijarle la IP en el router.
+  host: "192.168.0.146"
+  port: 4403
+  connect_timeout_s: 60     # espera a que el nodo envíe su configuración al conectar
+  retry_min_s: 5            # reintento tras perder la conexión (se dobla hasta retry_max_s)
+  retry_max_s: 120
+  idle_reconnect_s: 900     # sin ningún paquete en este tiempo, se reconecta
+  # Posición de casa para distancias y mapa, solo si el nodo no tiene GPS ni posición fija configurada.
+  home_lat:
+  home_lon:
+
+messages:
+  max_bytes: 200            # tamaño máximo de un mensaje (Meshtastic admite hasta 228 bytes)
+  want_ack: true            # pedir confirmación: el nodo reintenta y avisa si llegó o falló
+  hop_limit:                # vacío = el configurado en el nodo
+
+storage:
+  db_path: "data/loradata.db"
+  log_path: "data/loradata.log"
+
+web:
+  host: "0.0.0.0"
+  port: 8095

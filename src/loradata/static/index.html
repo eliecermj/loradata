@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoraData</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<header>
+  <h1>Lora<b>D</b>ata</h1>
+  <nav class="tabs" role="tablist">
+    <button data-tab="chat" role="tab" aria-selected="true">Mensajes</button>
+    <button data-tab="nodos" role="tab" aria-selected="false">Nodos <span class="count" id="n-count"></span></button>
+    <button data-tab="mapa" role="tab" aria-selected="false">Mapa</button>
+    <button data-tab="sistema" role="tab" aria-selected="false">Sistema</button>
+  </nav>
+  <span class="pill" id="pill"><i></i><span id="pill-txt">Cargando…</span></span>
+</header>
+
+<!-- ============================== MENSAJES ============================== -->
+<main class="tab chat" id="tab-chat">
+  <aside class="convs" id="convs">
+    <div class="convs-h">Canales</div>
+    <ul id="conv-ch"></ul>
+    <div class="convs-h">Directos</div>
+    <ul id="conv-dm"></ul>
+    <p class="muted small" id="dm-hint">Para escribir a un nodo, búscalo en «Nodos» o pulsa su nombre en un mensaje.</p>
+  </aside>
+  <section class="room" id="room">
+    <div class="room-h">
+      <button class="back" id="back" aria-label="Volver a las conversaciones">‹</button>
+      <div><div class="room-t" id="room-t">—</div><div class="muted small" id="room-s"></div></div>
+    </div>
+    <div class="msgs" id="msgs" aria-live="polite"></div>
+    <form class="compose" id="compose" autocomplete="off">
+      <div class="reply" id="reply" hidden><span id="reply-t"></span><button type="button" id="reply-x" aria-label="Cancelar respuesta">×</button></div>
+      <div class="compose-row">
+        <textarea id="text" rows="1" placeholder="Escribe un mensaje…" maxlength="1000"></textarea>
+        <button type="submit" id="send">Enviar</button>
+      </div>
+      <div class="compose-f"><span id="bytes" class="muted small"></span><span id="send-err" class="err small"></span></div>
+    </form>
+  </section>
+</main>
+
+<!-- ============================== NODOS ============================== -->
+<main class="tab" id="tab-nodos" hidden>
+  <div class="card">
+    <div class="toolbar">
+      <input type="search" id="n-q" placeholder="Buscar por nombre, id o hardware">
+      <select id="n-age" aria-label="Oídos en">
+        <option value="3600">Última hora</option>
+        <option value="86400" selected>Últimas 24 h</option>
+        <option value="604800">Última semana</option>
+        <option value="0">Todos</option>
+      </select>
+      <span class="muted small" id="n-shown"></span>
+    </div>
+    <div class="table-wrap">
+      <table class="nodes">
+        <thead><tr>
+          <th data-k="long_name">Nodo</th><th data-k="hw_model">Hardware</th><th data-k="last_heard">Oído</th>
+          <th data-k="snr" class="num">SNR</th><th data-k="hops" class="num">Saltos</th>
+          <th data-k="dist" class="num">Distancia</th><th data-k="battery" class="num">Batería</th><th></th>
+        </tr></thead>
+        <tbody id="n-body"></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<!-- ============================== MAPA ============================== -->
+<main class="tab" id="tab-mapa" hidden>
+  <div id="map" role="region" aria-label="Mapa de nodos"></div>
+  <div class="map-panel" id="map-panel">
+    <select id="m-age" aria-label="Nodos oídos en">
+      <option value="3600">Última hora</option>
+      <option value="86400" selected>Últimas 24 h</option>
+      <option value="604800">Última semana</option>
+      <option value="0">Todos</option>
+    </select>
+    <label class="chk"><input type="checkbox" id="m-links" checked> Enlaces directos</label>
+    <details id="m-leg-d"><summary>Leyenda</summary><div class="legend" id="m-legend"></div></details>
+    <div class="muted small" id="m-shown"></div>
+  </div>
+</main>
+
+<!-- ============================== SISTEMA ============================== -->
+<main class="tab" id="tab-sistema" hidden>
+  <div class="card">
+    <h2>Conexión con el nodo</h2>
+    <dl id="sys"></dl>
+    <p class="muted small">El nodo solo admite un cliente por WiFi a la vez: si abres la app del móvil por WiFi o la web
+      del propio nodo, LoraData pierde la conexión y la recupera sola al poco. Por Bluetooth no hay conflicto.</p>
+  </div>
+</main>
+
+<script src="static/app.js"></script>
+</body>
+</html>

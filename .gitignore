@@ -1,0 +1,25 @@
+# Configuración local y secretos
+.env
+config.yaml
+
+# Datos
+*.db
+*.db-wal
+*.db-shm
+*.log
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Editores / SO
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+.DS_Store
