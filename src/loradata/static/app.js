@@ -509,8 +509,16 @@ function renderLocal(L) {
   const airTx = ls.airUtilTx ?? dm.airUtilTx ?? air.utilization_tx;
   const up = ls.uptimeSeconds ?? dm.uptimeSeconds ?? air.seconds_since_boot;
   const heapFree = ls.heapFreeBytes ?? mem.heap_free, heapTot = ls.heapTotalBytes ?? mem.heap_total;
+  const be = L.battery;
+  const hrs = (h) => (h >= 48 ? `${nf(h / 24, 1)} días` : h >= 1 ? `${nf(h, 1)} h` : `${Math.round(h * 60)} min`);
+  let auton = null;
+  if (be) {
+    if (be.state === "discharging") auton = be.hours != null ? `quedan ≈ ${hrs(be.hours)} (−${nf(be.rate, 1)} %/h)` : be.slow ? "autonomía de muchas horas (< 1 %/h)" : "calculando autonomía…";
+    else if (be.state === "charging") auton = be.hours != null ? `cargando · llena en ≈ ${hrs(be.hours)}` : "cargando";
+    else auton = "con USB: sin consumir batería";
+  }
   $("tel-tiles").innerHTML = [
-    tile("Batería", usb ? "USB" : nf(bat, 0), usb ? "" : "%", [volt != null ? `${nf(volt, 2)} V` : null, charging ? "cargando" : usb ? "alimentado por USB" : null].filter(Boolean).join(" · "), usb ? null : bat, null),
+    tile("Batería", usb ? "USB" : nf(bat, 0), usb ? "" : "%", [volt != null ? `${nf(volt, 2)} V` : null, auton || (charging ? "cargando" : usb ? "alimentado por USB" : null)].filter(Boolean).join(" · "), usb ? null : bat, null),
     tile("Utilización del canal", nf(chUtil), "%", "todo lo que se oye en el aire", chUtil, [25, 40]),
     tile("Transmisión propia", nf(airTx, 2), "%", "tiempo en el aire en la última hora", airTx != null ? airTx * 10 : null, [5, 8]),
     tile("Encendido", fmtUptime(up), "", rep.device?.reboot_counter != null ? `${rep.device.reboot_counter} reinicios` : null),
@@ -547,6 +555,13 @@ function renderLocal(L) {
     group("Sensores", envRows),
     group("Medidor de energía", powRows),
   ].join("");
+  const secs = ra.screen_on_secs, off = secs != null && secs === L.screen_off_secs;
+  $("screen").hidden = secs == null;
+  $("screen").dataset.off = off ? "1" : "";
+  $("screen").textContent = off ? "Encender pantalla" : "Apagar pantalla";
+  $("screen-txt").textContent = secs == null ? "" : off
+    ? "Pantalla apagada: solo se enciende un instante al pulsar el botón o al llegar un mensaje."
+    : `Pantalla normal: se apaga ${secs === 0 ? "1 min" : secs >= 4294967295 ? "nunca" : secs < 60 ? secs + " s" : fmtUptime(secs)} después de pulsar el botón o de recibir un mensaje.`;
   const times = Object.values(t).map((x) => x._t).filter(Boolean);
   if (L.report_at) times.push(L.report_at);
   $("tel-when").textContent = times.length ? `actualizado ${ago(Math.max(...times))}` : "";
@@ -567,6 +582,19 @@ async function rebootNode() {
   }
 }
 $("reboot").addEventListener("click", rebootNode);
+$("screen").addEventListener("click", async () => {
+  const off = !$("screen").dataset.off, msg = $("reboot-msg");
+  $("screen").disabled = true;
+  msg.className = "small muted"; msg.textContent = "Enviando al nodo…";
+  try {
+    renderLocal(await api("/api/node/screen", { method: "POST", body: JSON.stringify({ off }) }));
+    msg.className = "small ok-txt"; msg.textContent = off ? "Pantalla apagada." : "Pantalla restaurada.";
+  } catch (e) {
+    msg.className = "small err"; msg.textContent = e.message;
+  } finally {
+    $("screen").disabled = false;
+  }
+});
 
 // ---- ajustes -----------------------------------------------------------------------
 async function loadSettings() {

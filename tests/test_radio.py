@@ -304,3 +304,49 @@ async def test_local_telemetry_and_reboot():
         assert rebooted == [5]
         radio.state = "waiting"
         assert c.post("/api/node/reboot").status_code == 409
+
+
+async def test_screen_off_and_restore():
+    radio, store, fake = make()
+    written = []
+    fake.localNode.localConfig.display = NS(screen_on_secs=30)
+    fake.localNode.writeConfig = lambda name: written.append((name, fake.localNode.localConfig.display.screen_on_secs))
+    app = create_app(radio.cfg, store, radio, background=False)
+    with TestClient(app) as c:
+        r = c.post("/api/node/screen", json={"off": True}).json()
+        assert r["radio"]["screen_on_secs"] == 1 and written == [("display", 1)]
+        c.post("/api/node/screen", json={"off": True})              # repetir no pierde el valor anterior
+        r = c.post("/api/node/screen", json={"off": False}).json()
+        assert r["radio"]["screen_on_secs"] == 30 and written[-1] == ("display", 30)
+        radio.state = "waiting"
+        assert c.post("/api/node/screen", json={"off": True}).status_code == 409
+
+
+def test_battery_estimate():
+    from loradata.radio import battery_estimate
+    t0 = 1_800_000_000
+    row = lambda m, pct, ext=False: {"ts": t0 + m * 60, "pct": pct, "mv": None, "ext": int(ext)}
+    # con USB antes; después descarga del 100 al 90 % en 2 h → 5 %/h → quedan 18 h
+    rows = [row(0, 100, True), row(10, 100, True)] + [row(20 + i * 30, 100 - i * 2.5) for i in range(5)]
+    e = battery_estimate(rows, t0)
+    assert e["state"] == "discharging" and e["rate"] == 5.0 and e["hours"] == 18.0
+    assert e["since"] == t0 + 20 * 60                     # el tramo empieza al quitar el USB
+    # poco tiempo de datos: aún no hay estimación
+    e = battery_estimate([row(0, 80), row(10, 79)], t0)
+    assert e["state"] == "discharging" and e["hours"] is None
+    # cargando del 60 al 70 % en 1 h → llena en 3 h
+    e = battery_estimate([row(0, 60, True), row(60, 70, True)], t0)
+    assert e["state"] == "charging" and e["hours"] == 3.0
+    # con USB y llena (o el nodo solo dice «alimentado»)
+    assert battery_estimate([row(0, None, True)], t0)["state"] == "full"
+    assert battery_estimate([], t0) is None
+
+
+async def test_battery_samples_from_telemetry():
+    radio, store, fake = make()
+    t = 1_800_000_000
+    for i in range(4):                                  # cada 40 min baja un 4 %
+        radio.handle_packet({"from": ME, "to": BROADCAST, "id": 60 + i, "rxTime": t + i * 2400, "decoded": {
+            "portnum": "TELEMETRY_APP", "telemetry": {"deviceMetrics": {"batteryLevel": 90 - 4 * i, "voltage": 4.0}}}})
+    rows = store.battery_since(t)
+    assert [r["pct"] for r in rows] == [90, 86, 82, 78] and rows[0]["mv"] == 4000

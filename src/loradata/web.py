@@ -37,6 +37,10 @@ class SettingsBody(BaseModel):
     home_lon: float | None = Field(None, ge=-180, le=180)
 
 
+class ScreenBody(BaseModel):
+    off: bool
+
+
 class ReadBody(BaseModel):
     last_id: int = Field(ge=0)
 
@@ -120,6 +124,13 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
         except SendError as e:
             raise HTTPException(409, str(e)) from None
         return {"ok": True}
+
+    @app.post("/api/node/screen")
+    async def screen(body: ScreenBody):
+        try:
+            return await radio.set_screen(body.off)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
 
     @app.get("/api/settings")
     async def get_settings():

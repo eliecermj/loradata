@@ -50,6 +50,12 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, id);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS battery (     -- batería del nodo local, para estimar la autonomía
+    ts INTEGER PRIMARY KEY,              -- epoch s
+    pct REAL,                            -- 0-100 (None si el nodo solo indica «alimentado»)
+    mv INTEGER,                          -- tensión en mV
+    ext INTEGER NOT NULL                 -- 1 = con USB / cargando
+);
 """
 
 NODE_FIELDS = ("id", "long_name", "short_name", "hw_model", "role", "has_key", "lat", "lon", "alt", "pos_time", "pos_precision",
@@ -172,6 +178,16 @@ class Store:
         cur = int(self.kv_get(f"read:{conv}", "0") or 0)
         if last_id > cur:
             self.kv_set(f"read:{conv}", str(last_id))
+
+    # ---- batería del nodo local ------------------------------------------------------
+    def add_battery(self, ts: int, pct: float | None, mv: int | None, ext: bool) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO battery(ts, pct, mv, ext) VALUES(?,?,?,?)",
+                             (ts, pct, mv, 1 if ext else 0))
+            self._db.execute("DELETE FROM battery WHERE ts < ?", (ts - 30 * 86400,))
+
+    def battery_since(self, ts: int) -> list[dict[str, Any]]:
+        return self._q("SELECT * FROM battery WHERE ts >= ? ORDER BY ts", (ts,))
 
     def counts(self) -> dict[str, int]:
         with self._lock:

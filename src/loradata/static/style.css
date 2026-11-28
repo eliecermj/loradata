@@ -43,6 +43,8 @@ h2 .r { margin-left: 8px; letter-spacing: .02em; text-transform: none; font-weig
 .tel-groups h3 { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
 .tel-groups dl { font-size: 13px; }
 .reboot { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.actions button.secondary { background: none; border: 1px solid var(--line); color: var(--ink); }
+.actions button.secondary:hover { border-color: var(--accent); }
 .actions button.danger { background: none; border: 1px solid rgba(255,90,95,.55); color: var(--crit); }
 .actions button.danger:hover { background: rgba(255,90,95,.1); }
 .settings .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }

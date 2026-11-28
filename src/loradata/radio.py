@@ -64,6 +64,9 @@ def _preset_name(iface) -> str | None:
         return None
 
 
+SCREEN_OFF_SECS = 1   # Meshtastic no tiene «apagar ya»: la pantalla se apaga 1 s después de cada aviso
+
+
 TELEMETRY_KINDS = ("deviceMetrics", "localStats", "environmentMetrics", "powerMetrics", "airQualityMetrics",
                    "healthMetrics")
 
@@ -88,6 +91,7 @@ def _radio_info(iface) -> dict[str, Any]:
             tx_power=lora.tx_power or None, hop_limit=lora.hop_limit, tx_enabled=lora.tx_enabled,
             frequency_slot=lora.channel_num or None, override_frequency=lora.override_frequency or None,
             role=_enum_name(config_pb2.Config.DeviceConfig.Role, lc.device.role),
+            screen_on_secs=int(lc.display.screen_on_secs),
             rebroadcast=_enum_name(config_pb2.Config.DeviceConfig.RebroadcastMode, lc.device.rebroadcast_mode),
         )
     except Exception:
@@ -107,6 +111,46 @@ def _fetch_report(host: str, timeout: float = 5) -> dict | None:
     with urllib.request.urlopen(f"http://{host}/json/report", timeout=timeout) as r:
         data = json.loads(r.read().decode("utf-8", "replace"))
     return data.get("data") if isinstance(data, dict) else None
+
+
+BATTERY_SAMPLE_S = 300       # una muestra de batería cada 5 min como mucho
+BATTERY_WINDOW_S = 6 * 3600  # ritmo de descarga: últimas 6 h del tramo actual
+
+
+def battery_estimate(rows: list[dict], now: float) -> dict[str, Any] | None:
+    """Autonomía según cómo ha variado el % en el tramo actual (descargando, o cargando con USB).
+
+    Se usa el % y no la capacidad de la batería, que el nodo no conoce. Hacen falta al menos 30 min y 2 puntos
+    de variación para dar una cifra; el % de Meshtastic sale de la tensión, así que es una aproximación.
+    """
+    if not rows:
+        return None
+    last = rows[-1]
+    ext = bool(last["ext"])
+    seg = []
+    for r in reversed(rows):                      # tramo actual: mismas condiciones que la última muestra
+        if bool(r["ext"]) != ext:
+            break
+        seg.append(r)
+    seg.reverse()
+    pts = [r for r in seg if r["pct"] is not None and r["ts"] >= last["ts"] - BATTERY_WINDOW_S]
+    state = "discharging" if not ext else ("full" if (last["pct"] or 0) >= 100 or last["pct"] is None else "charging")
+    out: dict[str, Any] = {"state": state, "pct": last["pct"], "since": seg[0]["ts"], "hours": None, "rate": None}
+    if state == "full" or len(pts) < 2:
+        return out
+    span_h = (pts[-1]["ts"] - pts[0]["ts"]) / 3600
+    delta = pts[-1]["pct"] - pts[0]["pct"]
+    if span_h < 0.5:
+        return out
+    if state == "discharging" and delta <= -2:
+        rate = -delta / span_h
+        out.update(rate=round(rate, 2), hours=round(pts[-1]["pct"] / rate, 1))
+    elif state == "charging" and delta >= 2:
+        rate = delta / span_h
+        out.update(rate=round(rate, 2), hours=round((100 - pts[-1]["pct"]) / rate, 1))
+    elif state == "discharging" and span_h >= 2 and delta > -2:
+        out["slow"] = True                        # menos de 1 %/h: autonomía muy larga
+    return out
 
 
 def _default_factory(cfg: AppConfig) -> Callable[[], Any]:
@@ -139,6 +183,7 @@ class Radio:
         self.radio_info: dict[str, Any] = {}
         self.report: dict | None = None             # /json/report del servidor web del nodo
         self.report_at: float | None = None
+        self._last_batt: tuple[float, bool] | None = None
         with contextlib.suppress(Exception):
             self.telemetry = json.loads(store.kv_get("telemetry") or "{}")
         self._task: asyncio.Task | None = None
@@ -446,6 +491,11 @@ class Radio:
             if isinstance(val, dict) and val:
                 self.telemetry[kind] = {k: v for k, v in val.items() if k != "raw"} | {"_t": heard}
                 changed = True
+        dm = tel.get("deviceMetrics") or {}
+        if dm.get("batteryLevel") is not None:
+            lvl = dm["batteryLevel"]
+            mv = int(dm["voltage"] * 1000) if dm.get("voltage") else None
+            self._battery_sample(None if lvl > 100 else lvl, mv, lvl > 100, heard)
         if changed:
             self.store.kv_set("telemetry", json.dumps(self.telemetry))
             self._emit("local", self.local_info())
@@ -460,12 +510,50 @@ class Radio:
                     rep = None    # el nodo puede no tener el servidor web activo
                 if rep is not None:
                     self.report, self.report_at = rep, time.time()
+                    pw = rep.get("power") or {}
+                    if pw.get("battery_percent") is not None and str(pw.get("has_battery")).lower() != "false":
+                        yes = lambda v: str(v).lower() == "true"
+                        self._battery_sample(pw["battery_percent"], pw.get("battery_voltage_mv"),
+                                             yes(pw.get("is_charging")) or yes(pw.get("has_usb")), self.report_at)
                     self._emit("local", self.local_info())
             await asyncio.sleep(60)
 
+    def _battery_sample(self, pct, mv, ext: bool, ts: float) -> None:
+        last = self._last_batt
+        if last and ts - last[0] < BATTERY_SAMPLE_S and last[1] == ext:
+            return
+        self._last_batt = (ts, ext)
+        self.store.add_battery(int(ts), pct, mv, ext)
+
     def local_info(self) -> dict[str, Any]:
         return {"telemetry": self.telemetry, "radio": self.radio_info, "report": self.report,
-                "report_at": self.report_at}
+                "report_at": self.report_at, "screen_off_secs": SCREEN_OFF_SECS,
+                "battery": battery_estimate(self.store.battery_since(int(time.time()) - 2 * 86400), time.time())}
+
+    async def set_screen(self, off: bool) -> dict[str, Any]:
+        """Deja la pantalla apagada (se enciende solo 1 s) o restaura el tiempo que tenía antes."""
+        if self.iface is None or self.state != "connected":
+            raise SendError("No hay conexión con el nodo")
+        node = self.iface.localNode
+        display = node.localConfig.display
+        current = int(display.screen_on_secs)
+        if off:
+            if current != SCREEN_OFF_SECS:
+                self.store.kv_set("screen_on_secs_before", str(current))
+            new = SCREEN_OFF_SECS
+        else:
+            prev = int(self.store.kv_get("screen_on_secs_before") or 0)
+            new = prev if prev != SCREEN_OFF_SECS else 0       # 0 = valor por defecto del nodo (1 min)
+        log.warning("Pantalla del nodo: %s (screen_on_secs %s → %s)", "apagada" if off else "normal", current, new)
+        display.screen_on_secs = new
+        try:
+            await asyncio.wait_for(asyncio.to_thread(node.writeConfig, "display"), 30)
+        except Exception as e:
+            display.screen_on_secs = current
+            raise SendError(f"El nodo no ha aceptado el cambio: {e}") from e
+        self.radio_info["screen_on_secs"] = new
+        self._emit("local", self.local_info())
+        return self.local_info()
 
     async def reboot(self, seconds: int = 5) -> None:
         if self.iface is None or self.state != "connected":
