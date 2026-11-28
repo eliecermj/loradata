@@ -462,13 +462,141 @@ function renderStatus() {
     ["Conectado desde", s.since ? new Date(s.since * 1000).toLocaleString("es-ES") : "—"],
     ["Último paquete", s.last_rx ? ago(s.last_rx) : "—"],
     ["Último error", s.error || "—"],
-    ["Posición de referencia", s.home ? `${s.home.lat.toFixed(4)}, ${s.home.lon.toFixed(4)} (${s.home.source === "node" ? "del nodo" : "de config.yaml"})` : "sin posición: configura node.home_lat / home_lon"],
+    ["Posición de referencia", s.home ? `${s.home.lat.toFixed(4)}, ${s.home.lon.toFixed(4)} (${s.home.source === "node" ? "del nodo" : "de config.yaml"})` : "sin posición: indícala en Ajustes"],
     ["Canales", (s.channels || []).map((c) => `${c.index}: ${c.name}`).join(" · ") || "—"],
     ["Guardado", `${s.nodes ?? "?"} nodos · ${s.messages ?? "?"} mensajes`],
   ];
   $("sys").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
   updateCompose();
 }
+
+// ---- telemetría del nodo local -----------------------------------------------------
+function fmtUptime(s) {
+  if (s == null) return null;
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+}
+const nf = (v, d = 1) => (v == null ? null : Number(v).toLocaleString("es-ES", { maximumFractionDigits: d }));
+function tile(label, value, unit, sub, pct, levels) {
+  if (value == null) return "";
+  let bar = "";
+  if (pct != null) {
+    const cls = levels ? (pct >= levels[1] ? "crit" : pct >= levels[0] ? "warn" : "") : "";
+    bar = `<div class="bar"><i class="${cls}" style="width:${Math.max(0, Math.min(100, pct))}%"></i></div>`;
+  }
+  return `<div class="tile"><div class="l">${esc(label)}</div><div class="v">${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}</div>${sub ? `<div class="s">${esc(sub)}</div>` : ""}${bar}</div>`;
+}
+function group(title, rows) {
+  rows = rows.filter(([, v]) => v != null && v !== "");
+  if (!rows.length) return "";
+  return `<div><h3>${esc(title)}</h3><dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl></div>`;
+}
+const ENV_LABELS = {
+  temperature: ["Temperatura", "°C"], relativeHumidity: ["Humedad", "%"], barometricPressure: ["Presión", "hPa"],
+  gasResistance: ["Resistencia de gas", "MΩ"], iaq: ["Calidad del aire (IAQ)", ""], lux: ["Luz", "lx"],
+  windSpeed: ["Viento", "m/s"], windDirection: ["Dirección del viento", "°"], rainfall1h: ["Lluvia 1 h", "mm"],
+  voltage: ["Tensión", "V"], current: ["Corriente", "mA"], soilMoisture: ["Humedad del suelo", "%"], soilTemperature: ["Temperatura del suelo", "°C"],
+};
+function renderLocal(L) {
+  if (!L) return;
+  const t = L.telemetry || {}, dm = t.deviceMetrics || {}, ls = t.localStats || {}, rep = L.report || {}, ra = L.radio || {};
+  const pw = rep.power || {}, air = rep.airtime || {}, mem = rep.memory || {}, wifi = rep.wifi || {}, rad = rep.radio || {};
+  const bat = dm.batteryLevel ?? (pw.battery_percent != null ? pw.battery_percent : null);
+  const volt = dm.voltage ?? (pw.battery_voltage_mv != null ? pw.battery_voltage_mv / 1000 : null);
+  const usb = bat != null && bat > 100;
+  const charging = pw.is_charging === true || pw.is_charging === "true";
+  const chUtil = ls.channelUtilization ?? dm.channelUtilization ?? air.channel_utilization;
+  const airTx = ls.airUtilTx ?? dm.airUtilTx ?? air.utilization_tx;
+  const up = ls.uptimeSeconds ?? dm.uptimeSeconds ?? air.seconds_since_boot;
+  const heapFree = ls.heapFreeBytes ?? mem.heap_free, heapTot = ls.heapTotalBytes ?? mem.heap_total;
+  $("tel-tiles").innerHTML = [
+    tile("Batería", usb ? "USB" : nf(bat, 0), usb ? "" : "%", [volt != null ? `${nf(volt, 2)} V` : null, charging ? "cargando" : usb ? "alimentado por USB" : null].filter(Boolean).join(" · "), usb ? null : bat, null),
+    tile("Utilización del canal", nf(chUtil), "%", "todo lo que se oye en el aire", chUtil, [25, 40]),
+    tile("Transmisión propia", nf(airTx, 2), "%", "tiempo en el aire en la última hora", airTx != null ? airTx * 10 : null, [5, 8]),
+    tile("Encendido", fmtUptime(up), "", rep.device?.reboot_counter != null ? `${rep.device.reboot_counter} reinicios` : null),
+    tile("Nodos en línea", ls.numOnlineNodes, "", ls.numTotalNodes != null ? `de ${ls.numTotalNodes} conocidos` : null),
+    tile("Ruido de fondo", ls.noiseFloor, "dBm", null),
+    tile("WiFi", wifi.rssi, "dBm", wifi.ip || null),
+  ].join("") || '<p class="muted small">Aún no ha llegado telemetría del nodo.</p>';
+  const env = t.environmentMetrics || {};
+  const envRows = Object.entries(env).filter(([k]) => k !== "_t" && ENV_LABELS[k]).map(([k, v]) => [ENV_LABELS[k][0], `${nf(v, 2)} ${ENV_LABELS[k][1]}`.trim()]);
+  const p = t.powerMetrics || {};
+  const powRows = [1, 2, 3, 4, 5, 6, 7, 8].flatMap((i) => [
+    [`Canal ${i} tensión`, p[`ch${i}Voltage`] != null ? `${nf(p[`ch${i}Voltage`], 2)} V` : null],
+    [`Canal ${i} corriente`, p[`ch${i}Current`] != null ? `${nf(p[`ch${i}Current`], 0)} mA` : null]]);
+  $("tel-groups").innerHTML = [
+    group("Tráfico (desde el arranque)", [
+      ["Paquetes enviados", nf(ls.numPacketsTx, 0)], ["Paquetes recibidos", nf(ls.numPacketsRx, 0)],
+      ["Recibidos con error", nf(ls.numPacketsRxBad, 0)], ["Duplicados", nf(ls.numRxDupe, 0)],
+      ["Repetidos para otros", nf(ls.numTxRelay, 0)], ["Repeticiones canceladas", nf(ls.numTxRelayCanceled, 0)],
+      ["Envíos descartados", nf(ls.numTxDropped, 0)],
+    ]),
+    group("Radio", [
+      ["Región", ra.region], ["Preset", ra.preset], ["Frecuencia", rad.frequency != null ? `${nf(rad.frequency, 3)} MHz` : null],
+      ["Potencia TX", ra.tx_power != null ? `${ra.tx_power} dBm` : null], ["Saltos máximos", ra.hop_limit],
+      ["Transmisión", ra.tx_enabled === false ? "desactivada" : ra.tx_enabled ? "activada" : null],
+      ["Rol", ra.role], ["Repetición", ra.rebroadcast],
+    ]),
+    group("Dispositivo", [
+      ["Hardware", ra.hw_model], ["Firmware", ra.firmware || S.status?.firmware],
+      ["Memoria libre", heapFree != null ? `${nf(heapFree / 1024, 0)} KB${heapTot ? ` de ${nf(heapTot / 1024, 0)} KB` : ""}` : null],
+      ["PSRAM libre", mem.psram_free != null ? `${nf(mem.psram_free / 1048576, 1)} MB de ${nf(mem.psram_total / 1048576, 1)} MB` : null],
+      ["Almacenamiento libre", mem.fs_free != null ? `${nf(mem.fs_free / 1048576, 1)} MB de ${nf(mem.fs_total / 1048576, 1)} MB` : null],
+      ["WiFi / Bluetooth", ra.has_wifi != null ? `${ra.has_wifi ? "sí" : "no"} / ${ra.has_bluetooth ? "sí" : "no"}` : null],
+    ]),
+    group("Sensores", envRows),
+    group("Medidor de energía", powRows),
+  ].join("");
+  const times = Object.values(t).map((x) => x._t).filter(Boolean);
+  if (L.report_at) times.push(L.report_at);
+  $("tel-when").textContent = times.length ? `actualizado ${ago(Math.max(...times))}` : "";
+}
+async function loadLocal() { renderLocal(await api("/api/local")); }
+async function rebootNode() {
+  const msg = $("reboot-msg");
+  if (!confirm("¿Reiniciar el nodo? Dejará de recibir y repetir mensajes durante unos segundos y LoraData se reconectará al terminar.")) return;
+  $("reboot").disabled = true;
+  msg.className = "small muted"; msg.textContent = "Enviando orden…";
+  try {
+    await api("/api/node/reboot", { method: "POST" });
+    msg.className = "small ok-txt"; msg.textContent = "El nodo se reinicia en 5 s. LoraData se reconectará solo.";
+  } catch (e) {
+    msg.className = "small err"; msg.textContent = e.message;
+  } finally {
+    setTimeout(() => { $("reboot").disabled = false; }, 15000);
+  }
+}
+$("reboot").addEventListener("click", rebootNode);
+
+// ---- ajustes -----------------------------------------------------------------------
+async function loadSettings() {
+  const s = await api("/api/settings");
+  $("s-host").value = s.host ?? "";
+  $("s-port").value = s.port ?? 4403;
+  $("s-lat").value = s.home_lat ?? "";
+  $("s-lon").value = s.home_lon ?? "";
+}
+async function saveSettings(ev) {
+  ev.preventDefault();
+  const msg = $("s-msg");
+  const num = (id) => ($(id).value.trim() === "" ? null : Number($(id).value));
+  const body = { host: $("s-host").value.trim(), port: num("s-port"), home_lat: num("s-lat"), home_lon: num("s-lon") };
+  if ((body.home_lat == null) !== (body.home_lon == null)) {
+    msg.className = "small err"; msg.textContent = "Indica latitud y longitud, o deja las dos vacías"; return;
+  }
+  $("s-save").disabled = true;
+  msg.className = "small muted"; msg.textContent = "Guardando…";
+  try {
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(body) });
+    msg.className = "small ok-txt";
+    msg.textContent = "Guardado. El estado de la conexión se actualiza arriba.";
+  } catch (e) {
+    msg.className = "small err"; msg.textContent = e.message;
+  } finally {
+    $("s-save").disabled = false;
+  }
+}
+$("settings").addEventListener("submit", saveSettings);
 
 // ---- eventos en vivo -----------------------------------------------------------
 function connectEvents() {
@@ -492,6 +620,7 @@ function connectEvents() {
     }
   });
   es.addEventListener("nodes", () => loadNodes().catch(() => {}));
+  es.addEventListener("local", (e) => { if (S.tab === "sistema") renderLocal(JSON.parse(e.data)); });
   es.onerror = () => { $("pill").className = "pill err"; $("pill-txt").textContent = "Sin conexión con LoraData"; };
   let opened = false;
   es.onopen = () => {   // al reconectar se recarga lo que haya podido llegar mientras tanto
@@ -511,6 +640,8 @@ function showTab(name) {
   document.querySelectorAll("main.tab").forEach((m) => { m.hidden = m.id !== `tab-${name}`; });
   if (name === "nodos") renderNodes();
   if (name === "chat") markRead();
+  if (name === "sistema") loadLocal().catch(() => {});
+  if (name === "sistema") loadSettings().catch((e) => { $("s-msg").className = "small err"; $("s-msg").textContent = e.message; });
   if (name === "mapa") showMap().catch((e) => { $("m-shown").textContent = "No se puede cargar el mapa: " + e.message; });
 }
 document.querySelector(".tabs").addEventListener("click", (e) => { const b = e.target.closest("button[data-tab]"); if (b) showTab(b.dataset.tab); });

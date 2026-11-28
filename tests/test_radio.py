@@ -158,7 +158,7 @@ async def test_send_validation():
 
 async def test_supervisor_reconnects_after_lost(monkeypatch):
     cfg = AppConfig()
-    cfg.node.retry_min_s = 1
+    cfg.node.retry_min_s = 0.01   # sin validar al asignar: reintentos casi inmediatos para el test
     store = Store(":memory:")
     made = []
 
@@ -171,8 +171,6 @@ async def test_supervisor_reconnects_after_lost(monkeypatch):
         return f
 
     radio = Radio(cfg, store, factory=factory)
-    real_sleep = asyncio.sleep
-    monkeypatch.setattr("loradata.radio.asyncio.sleep", lambda s: real_sleep(0))
     await radio.start()
     for _ in range(100):
         await asyncio.sleep(0.01)
@@ -234,3 +232,75 @@ def test_old_database_gets_new_column(tmp_path):
     Store(db).close()
     cols = {r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(nodes)")}
     assert "pos_precision" in cols
+
+
+async def test_settings_change_node_and_reconnect(monkeypatch):
+    cfg = AppConfig()
+    store = Store(":memory:")
+    hosts = []
+
+    def factory():
+        hosts.append(cfg.node.host)
+        if cfg.node.host == "192.168.0.146":
+            raise ConnectionRefusedError("nodo antiguo")
+        return FakeIface()
+
+    radio = Radio(cfg, store, factory=factory)
+    await radio.start()
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if radio.state == "waiting":
+            break
+    assert radio.state == "waiting"                      # el nodo antiguo no responde (espera 5 s)
+    await radio.apply_settings({"host": "192.168.0.200", "port": 4403, "home_lat": 40.3185, "home_lon": -3.7895})
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if radio.state == "connected":
+            break
+    assert radio.state == "connected" and hosts[-1] == "192.168.0.200"   # sin esperar al reintento
+    await radio.stop()
+    # los ajustes se guardan y se recuperan al arrancar de nuevo
+    cfg2 = AppConfig()
+    radio2 = Radio(cfg2, store, factory=factory)
+    assert radio2.settings() == {"host": "192.168.0.200", "port": 4403, "home_lat": 40.3185, "home_lon": -3.7895}
+    assert radio2.home() == {"lat": 40.3185, "lon": -3.7895, "source": "config"}
+
+
+def test_settings_api_validation():
+    radio, store, fake = make()
+    app = create_app(radio.cfg, store, radio, background=False)
+    with TestClient(app) as c:
+        assert c.get("/api/settings").json()["host"] == "192.168.0.146"
+        assert c.put("/api/settings", json={"host": "mal host", "port": 4403}).status_code == 422
+        assert c.put("/api/settings", json={"host": "10.0.0.5", "port": 70000}).status_code == 422
+        assert c.put("/api/settings", json={"host": "10.0.0.5", "port": 4403, "home_lat": 40}).status_code == 422
+        r = c.put("/api/settings", json={"host": "meshtastic.local", "port": 4403, "home_lat": None, "home_lon": None})
+        assert r.status_code == 200 and r.json()["host"] == "meshtastic.local"
+        assert radio._lost.is_set()                       # estaba conectado: se fuerza la reconexión
+
+
+async def test_local_telemetry_and_reboot():
+    radio, store, fake = make()
+    rebooted = []
+    fake.localNode.reboot = lambda secs=10: rebooted.append(secs)
+    radio.handle_packet({"from": ME, "to": BROADCAST, "id": 50, "decoded": {"portnum": "TELEMETRY_APP", "telemetry": {
+        "localStats": {"uptimeSeconds": 900, "channelUtilization": 21.5, "airUtilTx": 0.5, "numPacketsTx": 12,
+                       "numPacketsRx": 340, "numOnlineNodes": 60, "numTotalNodes": 130, "noiseFloor": -110}}}})
+    radio.handle_packet({"from": ME, "to": BROADCAST, "id": 51, "decoded": {"portnum": "TELEMETRY_APP", "telemetry": {
+        "deviceMetrics": {"batteryLevel": 101, "voltage": 4.3, "channelUtilization": 22.0}}}})
+    radio.handle_packet({"from": PEER, "to": BROADCAST, "id": 52, "decoded": {"portnum": "TELEMETRY_APP", "telemetry": {
+        "deviceMetrics": {"batteryLevel": 50}}}})              # de otro nodo: no es telemetría local
+    info = radio.local_info()
+    assert info["telemetry"]["localStats"]["numOnlineNodes"] == 60
+    assert info["telemetry"]["deviceMetrics"]["batteryLevel"] == 101
+    assert store.node(ME)["battery"] == 101 and store.node(PEER)["battery"] == 50
+    # se conserva tras reiniciar LoraData
+    radio2 = Radio(radio.cfg, store, factory=lambda: fake)
+    assert radio2.telemetry["localStats"]["noiseFloor"] == -110
+    app = create_app(radio.cfg, store, radio, background=False)
+    with TestClient(app) as c:
+        assert c.get("/api/local").json()["telemetry"]["localStats"]["numPacketsRx"] == 340
+        assert c.post("/api/node/reboot").json() == {"ok": True}
+        assert rebooted == [5]
+        radio.state = "waiting"
+        assert c.post("/api/node/reboot").status_code == 409

@@ -64,6 +64,51 @@ def _preset_name(iface) -> str | None:
         return None
 
 
+TELEMETRY_KINDS = ("deviceMetrics", "localStats", "environmentMetrics", "powerMetrics", "airQualityMetrics",
+                   "healthMetrics")
+
+
+def _enum_name(enum, value) -> str | None:
+    try:
+        return enum.Name(value)
+    except Exception:
+        return None
+
+
+def _radio_info(iface) -> dict[str, Any]:
+    """Configuración de radio y del dispositivo que el nodo envía al conectar."""
+    info: dict[str, Any] = {}
+    try:
+        from meshtastic.protobuf import config_pb2
+        lc = iface.localNode.localConfig
+        lora = lc.lora
+        info.update(
+            region=_enum_name(config_pb2.Config.LoRaConfig.RegionCode, lora.region),
+            preset=_preset_name(iface) if lora.use_preset else "personalizado",
+            tx_power=lora.tx_power or None, hop_limit=lora.hop_limit, tx_enabled=lora.tx_enabled,
+            frequency_slot=lora.channel_num or None, override_frequency=lora.override_frequency or None,
+            role=_enum_name(config_pb2.Config.DeviceConfig.Role, lc.device.role),
+            rebroadcast=_enum_name(config_pb2.Config.DeviceConfig.RebroadcastMode, lc.device.rebroadcast_mode),
+        )
+    except Exception:
+        pass
+    md = getattr(iface, "metadata", None)
+    if md is not None:
+        with contextlib.suppress(Exception):
+            from meshtastic.protobuf import mesh_pb2
+            info.update(hw_model=_enum_name(mesh_pb2.HardwareModel, md.hw_model), has_wifi=md.hasWifi,
+                        has_bluetooth=md.hasBluetooth, firmware=md.firmware_version)
+    return {k: v for k, v in info.items() if v is not None}
+
+
+def _fetch_report(host: str, timeout: float = 5) -> dict | None:
+    """Informe del servidor web del nodo (/json/report): batería, WiFi, memoria, ocupación del aire…"""
+    import urllib.request
+    with urllib.request.urlopen(f"http://{host}/json/report", timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    return data.get("data") if isinstance(data, dict) else None
+
+
 def _default_factory(cfg: AppConfig) -> Callable[[], Any]:
     def make():
         from meshtastic.tcp_interface import TCPInterface
@@ -86,9 +131,20 @@ class Radio:
         self.state = "stopped"                      # stopped / connecting / connected / waiting
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lost = asyncio.Event()
+        self._wake = asyncio.Event()               # interrumpe la espera entre reintentos
+        self._reconfigure = False
+        self._report_task: asyncio.Task | None = None
+        # telemetría del nodo local: por tipo (deviceMetrics, localStats…) con la hora de recepción en "_t"
+        self.telemetry: dict[str, dict] = {}
+        self.radio_info: dict[str, Any] = {}
+        self.report: dict | None = None             # /json/report del servidor web del nodo
+        self.report_at: float | None = None
+        with contextlib.suppress(Exception):
+            self.telemetry = json.loads(store.kv_get("telemetry") or "{}")
         self._task: asyncio.Task | None = None
         self._listeners: set[asyncio.Queue] = set()
         self._early_routing: dict[int, tuple[float, dict]] = {}  # confirmaciones que llegan antes de guardar el envío
+        self._load_settings()
         # lo último conocido del nodo, para que la web lo muestre aunque no haya conexión
         with contextlib.suppress(Exception):
             self.channels = json.loads(store.kv_get("channels") or "[]")
@@ -102,8 +158,13 @@ class Radio:
         pub.subscribe(self._on_receive, "meshtastic.receive")
         pub.subscribe(self._on_lost, "meshtastic.connection.lost")
         self._task = asyncio.create_task(self._supervise(), name="radio")
+        self._report_task = asyncio.create_task(self._poll_report(), name="report")
 
     async def stop(self) -> None:
+        if self._report_task:
+            self._report_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._report_task
         if self._task:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -145,8 +206,12 @@ class Radio:
                 await self._close()
             self.state = "waiting"
             self._emit("status", self.status())
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, self.cfg.node.retry_max_s)
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), delay)
+                delay = self.cfg.node.retry_min_s       # cambio de ajustes: reintento inmediato
+            except TimeoutError:
+                delay = min(delay * 2, self.cfg.node.retry_max_s)
 
     async def _watch(self) -> None:
         """Espera a que se pierda la conexión o a que el nodo deje de enviar paquetes."""
@@ -154,8 +219,12 @@ class Radio:
         while True:
             try:
                 await asyncio.wait_for(self._lost.wait(), 30)
-                self.last_error = "el nodo cerró la conexión"
-                log.warning("Conexión con el nodo perdida")
+                if self._reconfigure:
+                    self._reconfigure = False
+                    log.info("Cambio de nodo: se cierra la conexión actual")
+                else:
+                    self.last_error = "el nodo cerró la conexión"
+                    log.warning("Conexión con el nodo perdida")
                 return
             except TimeoutError:
                 pass
@@ -178,6 +247,10 @@ class Radio:
             name = ch.settings.name or (preset if role == "primary" else "") or f"Canal {ch.index}"
             chans.append({"index": int(ch.index), "name": name, "role": role})
         self.channels = chans
+        self.radio_info = _radio_info(iface)
+        mine = next((i for i in (iface.nodes or {}).values() if i.get("num") == self.my_num), None)
+        if mine and mine.get("deviceMetrics") and "deviceMetrics" not in self.telemetry:
+            self.telemetry["deviceMetrics"] = {**mine["deviceMetrics"], "_t": mine.get("lastHeard") or time.time()}
         self.store.kv_set("channels", json.dumps(chans, ensure_ascii=False))
         if self.my_num is not None:
             self.store.kv_set("my_num", str(self.my_num))
@@ -251,7 +324,10 @@ class Radio:
             pos = d.get("position") or {}
             fields.update(_pos_fields(pos))
         elif port == "TELEMETRY_APP":
-            dm = (d.get("telemetry") or {}).get("deviceMetrics") or {}
+            tel = d.get("telemetry") or {}
+            if frm == self.my_num:
+                self._local_telemetry(tel, heard)
+            dm = tel.get("deviceMetrics") or {}
             fields.update(battery=dm.get("batteryLevel"), voltage=dm.get("voltage"),
                           ch_util=dm.get("channelUtilization"), air_util=dm.get("airUtilTx"),
                           uptime=dm.get("uptimeSeconds"))
@@ -357,10 +433,81 @@ class Radio:
             "state": self.state, "connected": self.state == "connected",
             "host": self.cfg.node.host, "port": self.cfg.node.port,
             "since": self.connected_since, "last_rx": self.last_rx, "error": self.last_error,
-            "firmware": self.firmware, "channels": self.channels, "home": self.home(me), "max_bytes": self.cfg.messages.max_bytes,
+            "firmware": self.firmware, "channels": self.channels, "home": self.home(me), **self.store.counts(), "max_bytes": self.cfg.messages.max_bytes,
             "me": {"num": self.my_num, "id": node_id(self.my_num) if self.my_num is not None else None,
                    "long_name": (me or {}).get("long_name"), "short_name": (me or {}).get("short_name")},
         }
+
+    # ---- telemetría y acciones sobre el nodo local -----------------------------------
+    def _local_telemetry(self, tel: dict, heard: float) -> None:
+        changed = False
+        for kind in TELEMETRY_KINDS:
+            val = tel.get(kind)
+            if isinstance(val, dict) and val:
+                self.telemetry[kind] = {k: v for k, v in val.items() if k != "raw"} | {"_t": heard}
+                changed = True
+        if changed:
+            self.store.kv_set("telemetry", json.dumps(self.telemetry))
+            self._emit("local", self.local_info())
+
+    async def _poll_report(self) -> None:
+        """Lee cada minuto el informe web del nodo. No usa la conexión TCP, así que no la interrumpe."""
+        while True:
+            if self.state == "connected":
+                try:
+                    rep = await asyncio.to_thread(_fetch_report, self.cfg.node.host)
+                except Exception:
+                    rep = None    # el nodo puede no tener el servidor web activo
+                if rep is not None:
+                    self.report, self.report_at = rep, time.time()
+                    self._emit("local", self.local_info())
+            await asyncio.sleep(60)
+
+    def local_info(self) -> dict[str, Any]:
+        return {"telemetry": self.telemetry, "radio": self.radio_info, "report": self.report,
+                "report_at": self.report_at}
+
+    async def reboot(self, seconds: int = 5) -> None:
+        if self.iface is None or self.state != "connected":
+            raise SendError("No hay conexión con el nodo")
+        iface = self.iface
+        log.warning("Reinicio del nodo solicitado desde la web (en %d s)", seconds)
+        try:
+            await asyncio.wait_for(asyncio.to_thread(iface.localNode.reboot, seconds), 30)
+        except Exception as e:
+            raise SendError(f"El nodo no ha aceptado la orden de reinicio: {e}") from e
+
+    # ---- ajustes editables desde la web (se guardan en la base de datos) -----------
+    SETTINGS = ("host", "port", "home_lat", "home_lon")
+
+    def _load_settings(self) -> None:
+        with contextlib.suppress(Exception):
+            saved = json.loads(self.store.kv_get("settings") or "{}")
+            for k in self.SETTINGS:
+                if k in saved:
+                    setattr(self.cfg.node, k, saved[k])
+
+    def settings(self) -> dict[str, Any]:
+        return {k: getattr(self.cfg.node, k) for k in self.SETTINGS}
+
+    async def apply_settings(self, new: dict[str, Any]) -> dict[str, Any]:
+        """Guarda los ajustes y, si cambia el nodo, se reconecta a la nueva dirección."""
+        old = self.settings()
+        for k in self.SETTINGS:
+            if k in new:
+                setattr(self.cfg.node, k, new[k])
+        cur = self.settings()
+        self.store.kv_set("settings", json.dumps(cur))
+        log.info("Ajustes guardados: nodo %s:%s, posición de referencia %s, %s",
+                 cur["host"], cur["port"], cur["home_lat"], cur["home_lon"])
+        if (old["host"], old["port"]) != (cur["host"], cur["port"]):
+            self.last_error = None
+            if self.state == "connected":
+                self._reconfigure = True
+                self._lost.set()                       # _watch cierra la conexión y se reconecta
+            self._wake.set()
+        self._emit("status", self.status())
+        return cur
 
     def home(self, me: dict | None = None) -> dict[str, Any] | None:
         """Posición desde la que se miden las distancias: la del nodo local o, si no tiene, la de config.yaml."""

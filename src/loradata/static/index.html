@@ -94,6 +94,29 @@
     <p class="muted small">El nodo solo admite un cliente por WiFi a la vez: si abres la app del móvil por WiFi o la web
       del propio nodo, LoraData pierde la conexión y la recupera sola al poco. Por Bluetooth no hay conflicto.</p>
   </div>
+  <section class="card">
+    <h2>Telemetría del nodo <span class="r" id="tel-when"></span></h2>
+    <div class="tiles" id="tel-tiles"></div>
+    <div class="tel-groups" id="tel-groups"></div>
+    <div class="actions reboot">
+      <button type="button" class="danger" id="reboot">Reiniciar nodo</button>
+      <span class="small" id="reboot-msg" role="status"></span>
+    </div>
+  </section>
+  <form class="card settings" id="settings" autocomplete="off">
+    <h2>Ajustes</h2>
+    <div class="fields">
+      <label>IP o nombre del nodo<input id="s-host" required placeholder="192.168.0.146" inputmode="url" spellcheck="false"></label>
+      <label>Puerto<input id="s-port" type="number" min="1" max="65535" required placeholder="4403"></label>
+    </div>
+    <p class="muted small">El nodo tiene que tener el WiFi activado. Al guardar, LoraData se conecta a la nueva dirección.</p>
+    <div class="fields">
+      <label>Latitud de referencia<input id="s-lat" type="number" step="any" min="-90" max="90" placeholder="40.3185"></label>
+      <label>Longitud de referencia<input id="s-lon" type="number" step="any" min="-180" max="180" placeholder="-3.7895"></label>
+    </div>
+    <p class="muted small">Se usa para las distancias y el mapa solo cuando el nodo no tiene GPS ni posición fija.</p>
+    <div class="actions"><button type="submit" id="s-save">Guardar</button><span class="small" id="s-msg" role="status"></span></div>
+  </form>
 </main>
 
 <script src="static/app.js"></script>

@@ -30,6 +30,13 @@ class SendBody(BaseModel):
     reply_id: int | None = None
 
 
+class SettingsBody(BaseModel):
+    host: str = Field(pattern=r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")   # IP o nombre del nodo
+    port: int = Field(4403, ge=1, le=65535)
+    home_lat: float | None = Field(None, ge=-90, le=90)
+    home_lon: float | None = Field(None, ge=-180, le=180)
+
+
 class ReadBody(BaseModel):
     last_id: int = Field(ge=0)
 
@@ -101,6 +108,28 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
             return await radio.send_text(body.conv, body.text, body.reply_id)
         except SendError as e:
             raise HTTPException(409, str(e)) from None
+
+    @app.get("/api/local")
+    async def local():
+        return radio.local_info()
+
+    @app.post("/api/node/reboot")
+    async def reboot():
+        try:
+            await radio.reboot()
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+        return {"ok": True}
+
+    @app.get("/api/settings")
+    async def get_settings():
+        return radio.settings()
+
+    @app.put("/api/settings")
+    async def put_settings(body: SettingsBody):
+        if (body.home_lat is None) != (body.home_lon is None):
+            raise HTTPException(422, "Indica latitud y longitud, o deja las dos vacías")
+        return await radio.apply_settings(body.model_dump())
 
     @app.get("/api/events")
     async def events(request: Request):
