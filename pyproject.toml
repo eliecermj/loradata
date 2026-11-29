@@ -27,7 +27,7 @@ loradata = "loradata.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-loradata = ["static/*.html", "static/*.css", "static/*.js"]
+loradata = ["static/*.html", "static/*.css", "static/*.js", "static/*.png"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

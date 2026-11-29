@@ -113,6 +113,7 @@ def _fetch_report(host: str, timeout: float = 5) -> dict | None:
     return data.get("data") if isinstance(data, dict) else None
 
 
+REPORT_INTERVAL_S = 300     # informe web del nodo: cada 5 min (los nodos sin PSRAM van justos de memoria)
 BATTERY_SAMPLE_S = 300       # una muestra de batería cada 5 min como mucho
 BATTERY_WINDOW_S = 6 * 3600  # ritmo de descarga: últimas 6 h del tramo actual
 
@@ -177,6 +178,7 @@ class Radio:
         self._lost = asyncio.Event()
         self._wake = asyncio.Event()               # interrumpe la espera entre reintentos
         self._reconfigure = False
+        self._fast_retry = False                   # reconexión pedida por nosotros: sin esperar
         self._report_task: asyncio.Task | None = None
         # telemetría del nodo local: por tipo (deviceMetrics, localStats…) con la hora de recepción en "_t"
         self.telemetry: dict[str, dict] = {}
@@ -251,6 +253,10 @@ class Radio:
                 await self._close()
             self.state = "waiting"
             self._emit("status", self.status())
+            if self._fast_retry:
+                self._fast_retry = False
+                delay = self.cfg.node.retry_min_s
+                continue
             self._wake.clear()
             try:
                 await asyncio.wait_for(self._wake.wait(), delay)
@@ -266,13 +272,14 @@ class Radio:
                 await asyncio.wait_for(self._lost.wait(), 30)
                 if self._reconfigure:
                     self._reconfigure = False
-                    log.info("Cambio de nodo: se cierra la conexión actual")
+                    log.info("Se rehace la conexión con el nodo")
                 else:
                     self.last_error = "el nodo cerró la conexión"
                     log.warning("Conexión con el nodo perdida")
                 return
             except TimeoutError:
                 pass
+            self._emit("status", self.status())      # la web ve avanzar «último paquete» y los totales
             if self.last_rx and time.time() - self.last_rx > idle:
                 self.last_error = f"sin paquetes desde hace {idle:.0f} s"
                 log.warning("Sin paquetes del nodo desde hace %.0f s: se reconecta", idle)
@@ -281,7 +288,14 @@ class Radio:
     def _on_connected(self, iface) -> None:
         self.state = "connected"
         self.connected_since = self.last_rx = time.time()
+        prev = self.my_num
         self.my_num = iface.myInfo.my_node_num if iface.myInfo else None
+        if prev is not None and self.my_num is not None and prev != self.my_num:
+            # otro dispositivo: la telemetría y el historial de batería del anterior ya no valen
+            log.info("Nodo distinto (%s → %s): se borra la telemetría del anterior", node_id(prev), node_id(self.my_num))
+            self.telemetry, self.report, self.report_at, self._last_batt = {}, None, None, None
+            self.store.kv_set("telemetry", "{}")
+            self.store.clear_battery()
         self.firmware = getattr(getattr(iface, "metadata", None), "firmware_version", None) or None
         preset = _preset_name(iface)
         chans = []
@@ -433,8 +447,6 @@ class Radio:
         n = len(text.encode("utf-8"))
         if n > self.cfg.messages.max_bytes:
             raise SendError(f"El mensaje ocupa {n} bytes; el máximo es {self.cfg.messages.max_bytes}")
-        if self.iface is None or self.state != "connected":
-            raise SendError("No hay conexión con el nodo")
         kind, _, val = conv.partition(":")
         try:
             num = int(val)
@@ -450,6 +462,7 @@ class Radio:
             dest, ch = num, 0
         else:
             raise SendError(f"Conversación no válida: {conv}")
+        await self._ensure_fresh()
         iface = self.iface
         try:
             pkt = await asyncio.to_thread(
@@ -516,7 +529,7 @@ class Radio:
                         self._battery_sample(pw["battery_percent"], pw.get("battery_voltage_mv"),
                                              yes(pw.get("is_charging")) or yes(pw.get("has_usb")), self.report_at)
                     self._emit("local", self.local_info())
-            await asyncio.sleep(60)
+            await asyncio.sleep(REPORT_INTERVAL_S)
 
     def _battery_sample(self, pct, mv, ext: bool, ts: float) -> None:
         last = self._last_batt
@@ -530,10 +543,29 @@ class Radio:
                 "report_at": self.report_at, "screen_off_secs": SCREEN_OFF_SECS,
                 "battery": battery_estimate(self.store.battery_since(int(time.time()) - 2 * 86400), time.time())}
 
-    async def set_screen(self, off: bool) -> dict[str, Any]:
-        """Deja la pantalla apagada (se enciende solo 1 s) o restaura el tiempo que tenía antes."""
+    async def _ensure_fresh(self) -> None:
+        """Antes de escribir al nodo: si lleva tiempo callado, la conexión puede estar muerta sin saberlo
+        (al escribir en ella la orden se pierde). En ese caso se reconecta y se espera a tenerla de nuevo."""
         if self.iface is None or self.state != "connected":
             raise SendError("No hay conexión con el nodo")
+        if self.last_rx and time.time() - self.last_rx <= self.cfg.node.stale_before_write_s:
+            return
+        log.info("El nodo lleva %.0f s sin enviar nada: se reconecta antes de escribir",
+                 time.time() - (self.last_rx or 0))
+        old = self.iface
+        self._reconfigure = True
+        self._fast_retry = True
+        self._lost.set()
+        deadline = time.time() + self.cfg.node.connect_timeout_s + 15
+        while time.time() < deadline:
+            await asyncio.sleep(0.2)
+            if self.iface is not None and self.iface is not old and self.state == "connected":
+                return
+        raise SendError("El nodo no responde: no se ha podido rehacer la conexión")
+
+    async def set_screen(self, off: bool) -> dict[str, Any]:
+        """Deja la pantalla apagada (se enciende solo 1 s) o restaura el tiempo que tenía antes."""
+        await self._ensure_fresh()
         node = self.iface.localNode
         display = node.localConfig.display
         current = int(display.screen_on_secs)
@@ -556,8 +588,7 @@ class Radio:
         return self.local_info()
 
     async def reboot(self, seconds: int = 5) -> None:
-        if self.iface is None or self.state != "connected":
-            raise SendError("No hay conexión con el nodo")
+        await self._ensure_fresh()
         iface = self.iface
         log.warning("Reinicio del nodo solicitado desde la web (en %d s)", seconds)
         try:
@@ -592,6 +623,7 @@ class Radio:
             self.last_error = None
             if self.state == "connected":
                 self._reconfigure = True
+                self._fast_retry = True
                 self._lost.set()                       # _watch cierra la conexión y se reconecta
             self._wake.set()
         self._emit("status", self.status())

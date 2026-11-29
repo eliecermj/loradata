@@ -350,3 +350,41 @@ async def test_battery_samples_from_telemetry():
             "portnum": "TELEMETRY_APP", "telemetry": {"deviceMetrics": {"batteryLevel": 90 - 4 * i, "voltage": 4.0}}}})
     rows = store.battery_since(t)
     assert [r["pct"] for r in rows] == [90, 86, 82, 78] and rows[0]["mv"] == 4000
+
+
+async def test_reconnects_before_writing_on_stale_connection():
+    cfg = AppConfig()
+    store = Store(":memory:")
+    made = []
+
+    def factory():
+        f = FakeIface()
+        made.append(f)
+        return f
+
+    radio = Radio(cfg, store, factory=factory)
+    await radio.start()
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if radio.state == "connected":
+            break
+    radio.last_rx = time.time() - 600                    # conexión callada: probablemente muerta
+    t = time.time()
+    row = await radio.send_text("ch:0", "hola")
+    assert time.time() - t < 2                            # sin la espera normal entre reintentos (5 s)
+    assert len(made) == 2 and made[0].closed              # se rehízo la conexión antes de enviar
+    assert made[0].sent == [] and made[1].sent[0][0] == "hola" and row["status"] == "pending"
+    await radio.stop()
+
+
+def test_switching_node_clears_previous_telemetry():
+    radio, store, fake = make()
+    radio.handle_packet({"from": ME, "to": BROADCAST, "id": 70, "decoded": {"portnum": "TELEMETRY_APP", "telemetry": {
+        "deviceMetrics": {"batteryLevel": 80, "voltage": 4.0}}}})
+    assert radio.telemetry and store.battery_since(0)
+    other = FakeIface()
+    other.myInfo = NS(my_node_num=0xF6FAB738)
+    radio._on_connected(other)
+    assert radio.telemetry == {} and store.battery_since(0) == [] and store.kv_get("telemetry") == "{}"
+    radio._on_connected(other)                            # reconectar al mismo nodo no borra nada nuevo
+    assert radio.my_num == 0xF6FAB738

@@ -17,9 +17,12 @@ class NodeConfig(BaseModel):
     connect_timeout_s: float = Field(60, ge=5)      # espera a que el nodo envíe su configuración
     retry_min_s: float = Field(5, ge=1)             # reintento tras perder la conexión (crece hasta retry_max_s)
     retry_max_s: float = Field(120, ge=1)
-    # Si no llega ningún paquete en este tiempo se da la conexión por muerta y se reconecta
-    # (la malla suele enviar algo cada pocos segundos; el nodo además responde al latido cada 5 min).
-    idle_reconnect_s: float = Field(900, ge=60)
+    # Si no llega ningún paquete en este tiempo se da la conexión por muerta y se reconecta. Algunos nodos
+    # (p. ej. Heltec V3 con WiFi, poca memoria) dejan de enviar al cliente TCP sin cerrar la conexión.
+    idle_reconnect_s: float = Field(120, ge=60)
+    # Antes de escribir al nodo (enviar, reiniciar…), si lleva este tiempo sin enviar nada se reconecta primero,
+    # para no escribir en una conexión muerta y perder la orden.
+    stale_before_write_s: float = Field(90, ge=20)
     # Posición para medir distancias y centrar el mapa si el nodo local no tiene GPS ni posición fija.
     home_lat: float | None = Field(None, ge=-90, le=90)
     home_lon: float | None = Field(None, ge=-180, le=180)

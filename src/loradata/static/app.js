@@ -702,6 +702,7 @@ document.querySelector(".nodes thead").addEventListener("click", (e) => {
 });
 document.addEventListener("visibilitychange", markRead);
 setInterval(() => { if (S.conv && S.msgs.some((m) => m.status === "pending")) renderMsgs(false); renderStatus(); }, 30000);
+setInterval(() => { if (S.tab === "sistema" && !document.hidden) loadLocal().catch(() => {}); }, 60000);
 
 (async function init() {
   try {

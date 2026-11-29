@@ -8,7 +8,8 @@ node:
   connect_timeout_s: 60     # espera a que el nodo envíe su configuración al conectar
   retry_min_s: 5            # reintento tras perder la conexión (se dobla hasta retry_max_s)
   retry_max_s: 120
-  idle_reconnect_s: 900     # sin ningún paquete en este tiempo, se reconecta
+  idle_reconnect_s: 120     # sin ningún paquete en este tiempo, se reconecta
+  stale_before_write_s: 90  # antes de enviar algo, si el nodo lleva este tiempo callado se reconecta primero
   # Posición de casa para distancias y mapa, solo si el nodo no tiene GPS ni posición fija configurada.
   home_lat:
   home_lon:

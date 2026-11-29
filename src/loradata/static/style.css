@@ -2,6 +2,7 @@
   --bg: #0b0c0e; --surface: #16181c; --surface-2: #1d2025; --line: #2a2e35;
   --ink: #f2f2f2; --ink-2: #b4b8bf; --muted: #7a8089;
   --accent: #3d93dc; --out: #1d3a57; --out-line: #2c5680;
+  --brand: #ff2a1f;
   --good: #34b27b; --warn: #f2c230; --crit: #ff5a5f;
 }
 * { box-sizing: border-box; }
@@ -11,7 +12,9 @@ body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 "Seg
 button, input, select, textarea { font: inherit; color: inherit; }
 header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 header h1 { margin: 0; font-size: 18px; letter-spacing: .3em; text-transform: uppercase; font-weight: 600; }
-header h1 b { color: var(--accent); font-weight: 600; }
+header h1 b { color: var(--brand); font-weight: 700; }
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand img { width: 34px; height: 34px; border-radius: 8px; display: block; box-shadow: 0 0 14px rgba(255,42,31,.35); }
 .tabs { display: flex; gap: 4px; }
 .tabs button { background: none; border: 1px solid transparent; border-radius: 999px; padding: 5px 12px; color: var(--ink-2); cursor: pointer; }
 .tabs button[aria-selected="true"] { border-color: var(--line); background: var(--surface-2); color: var(--ink); }
@@ -149,6 +152,7 @@ table.nodes { width: 100%; border-collapse: collapse; font-size: 14px; }
 @media (max-width: 760px) {
   header { padding: 10px 16px; gap: 8px 12px; }
   header h1 { font-size: 16px; letter-spacing: .2em; }
+  .brand img { width: 28px; height: 28px; }
   .tabs { order: 3; width: 100%; }
   .tabs button { flex: 1; padding: 5px 8px; }
   .pill { margin-left: auto; max-width: 55%; }

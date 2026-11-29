@@ -186,6 +186,10 @@ class Store:
                              (ts, pct, mv, 1 if ext else 0))
             self._db.execute("DELETE FROM battery WHERE ts < ?", (ts - 30 * 86400,))
 
+    def clear_battery(self) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM battery")
+
     def battery_since(self, ts: int) -> list[dict[str, Any]]:
         return self._q("SELECT * FROM battery WHERE ts >= ? ORDER BY ts", (ts,))
 
