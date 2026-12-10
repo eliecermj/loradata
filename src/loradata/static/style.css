@@ -166,3 +166,7 @@ table.nodes { width: 100%; border-collapse: collapse; font-size: 14px; }
   .nodes .hw, .nodes th[data-k="hw_model"], .nodes .bat, .nodes th[data-k="battery"] { display: none; }
   .map-panel { bottom: 18px; padding: 8px 10px; }
 }
+/* enlace a Beiel Control */
+.beiel { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 30px; height: 30px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink-2); }
+.beiel:hover { color: var(--ink); background: var(--surface-2); }
+.beiel svg { width: 14px; height: 14px; }
