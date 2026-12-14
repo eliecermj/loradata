@@ -388,3 +388,51 @@ def test_switching_node_clears_previous_telemetry():
     assert radio.telemetry == {} and store.battery_since(0) == [] and store.kv_get("telemetry") == "{}"
     radio._on_connected(other)                            # reconectar al mismo nodo no borra nada nuevo
     assert radio.my_num == 0xF6FAB738
+
+
+async def test_scan_identifies_meshtastic_nodes():
+    """Un servidor falso que habla la API TCP se identifica; uno que no, sale como equipo desconocido."""
+    import ipaddress
+    import struct
+
+    from meshtastic.protobuf import mesh_pb2
+
+    from loradata import scan as netscan
+
+    def frame(m):
+        b = m.SerializeToString()
+        return b"\x94\xc3" + struct.pack(">H", len(b)) + b
+
+    async def fake_node(r, w):
+        await r.readexactly(4)
+        w.write(b"debug log\r\n" + frame(mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x92542C70))))
+        w.write(frame(mesh_pb2.FromRadio(metadata=mesh_pb2.DeviceMetadata(firmware_version="2.7.26"))))
+        user = mesh_pb2.User(long_name="Beiel 2c70", short_name="2c70", hw_model=mesh_pb2.HardwareModel.HELTEC_V4)
+        w.write(frame(mesh_pb2.FromRadio(node_info=mesh_pb2.NodeInfo(num=0x92542C70, user=user))))
+        await w.drain()
+        await r.read()
+        w.close()
+
+    async def silent(r, w):
+        await r.read()
+        w.close()
+
+    node = await asyncio.start_server(fake_node, "127.0.0.1", 0)
+    other = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port, other_port = node.sockets[0].getsockname()[1], other.sockets[0].getsockname()[1]
+    async with node, other:
+        info = await netscan.identify("127.0.0.1", port, timeout=3)
+        assert info == {"num": 0x92542C70, "id": "!92542c70", "firmware": "2.7.26", "long_name": "Beiel 2c70",
+                        "short_name": "2c70", "hw_model": "HELTEC_V4"}
+        assert await netscan.identify("127.0.0.1", other_port, timeout=0.5) is None
+        net = [ipaddress.IPv4Network("127.0.0.0/30")]
+        found = await netscan.scan(net, port)
+        assert [(n["host"], n["meshtastic"], n["current"]) for n in found] == [("127.0.0.1", True, False)]
+        found = await netscan.scan(net, port, skip={"127.0.0.1": {"num": 1, "long_name": "Yo"}})
+        assert found[0]["current"] and found[0]["long_name"] == "Yo"
+
+
+def test_scan_api_rejects_bad_port():
+    radio, store, _ = make()
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        assert c.post("/api/scan", json={"port": 0}).status_code == 422

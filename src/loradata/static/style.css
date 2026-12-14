@@ -60,6 +60,12 @@ h2 .r { margin-left: 8px; letter-spacing: .02em; text-transform: none; font-weig
 .actions button { background: var(--accent); border: 0; border-radius: 10px; padding: 8px 18px; color: #fff; font-weight: 600; cursor: pointer; }
 .actions button[disabled] { opacity: .5; cursor: wait; }
 .ok-txt { color: var(--good); }
+.scan { list-style: none; margin: 10px 0 14px; padding: 0; border: 1px solid var(--line); border-radius: 10px; }
+.scan li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 12px; padding: 8px 12px; }
+.scan li + li { border-top: 1px solid var(--line); }
+.scan li b { font-weight: 600; } .scan li .small { grid-column: 1; }
+.scan li button { grid-row: 1 / span 2; grid-column: 2; background: none; border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; cursor: pointer; color: var(--ink); white-space: nowrap; }
+.scan li button:hover { border-color: var(--accent); }
 
 /* ---- chat ---- */
 .chat { display: grid; grid-template-columns: 280px minmax(0, 1fr); }

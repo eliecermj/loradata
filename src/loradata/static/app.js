@@ -625,6 +625,48 @@ async function saveSettings(ev) {
   }
 }
 $("settings").addEventListener("submit", saveSettings);
+function scanItem(n) {
+  const name = n.meshtastic ? (n.long_name || n.id || "Nodo Meshtastic") : "Equipo desconocido";
+  const bits = [n.short_name && n.long_name !== n.short_name ? n.short_name : null, n.id, n.hw_model, n.firmware && `firmware ${n.firmware}`]
+    .filter(Boolean).map(esc).join(" · ");
+  const note = n.current ? ' <span class="ok-txt">· conectado ahora</span>'
+    : n.meshtastic ? "" : ' <span class="muted">· el puerto está abierto pero no responde como un nodo Meshtastic</span>';
+  return `<li><span><b>${esc(name)}</b> <span class="muted">${esc(n.host)}:${n.port}</span></span>
+    <span class="small muted">${bits}${note}</span>
+    <button type="button" data-host="${esc(n.host)}" data-port="${n.port}">Usar</button></li>`;
+}
+async function scanNodes() {
+  const msg = $("scan-msg"), list = $("scan-list");
+  const port = Number($("s-port").value) || 4403;
+  $("s-scan").disabled = true; list.hidden = true;
+  msg.className = "small muted"; msg.textContent = `Buscando equipos con el puerto ${port} abierto…`;
+  try {
+    const r = await api("/api/scan", { method: "POST", body: JSON.stringify({ port }) });
+    const nets = r.networks.join(", ") || "ninguna";
+    if (!r.nodes.length) {
+      msg.className = "small err";
+      msg.textContent = `No se ha encontrado ningún nodo en ${nets}. Comprueba que el nodo está encendido y con el WiFi activado.`;
+      return;
+    }
+    const mesh = r.nodes.filter((n) => n.meshtastic).length;
+    msg.className = "small muted";
+    msg.textContent = `${mesh} nodo${mesh === 1 ? "" : "s"} en ${nets}. Pulsa «Usar» y después «Guardar».`;
+    list.innerHTML = r.nodes.map(scanItem).join("");
+    list.hidden = false;
+  } catch (e) {
+    msg.className = "small err"; msg.textContent = e.message;
+  } finally {
+    $("s-scan").disabled = false;
+  }
+}
+$("s-scan").addEventListener("click", scanNodes);
+$("scan-list").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-host]");
+  if (!b) return;
+  $("s-host").value = b.dataset.host; $("s-port").value = b.dataset.port;
+  $("s-msg").className = "small muted"; $("s-msg").textContent = `Dirección ${b.dataset.host} puesta. Pulsa «Guardar» para conectarte.`;
+  $("s-host").focus();
+});
 
 // ---- eventos en vivo -----------------------------------------------------------
 function connectEvents() {

@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import re
+import socket
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -16,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import AppConfig
+from . import scan as netscan
 from .radio import Radio, SendError
 from .store import Store
 
@@ -35,6 +37,10 @@ class SettingsBody(BaseModel):
     port: int = Field(4403, ge=1, le=65535)
     home_lat: float | None = Field(None, ge=-90, le=90)
     home_lon: float | None = Field(None, ge=-180, le=180)
+
+
+class ScanBody(BaseModel):
+    port: int = Field(4403, ge=1, le=65535)
 
 
 class ScreenBody(BaseModel):
@@ -141,6 +147,28 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
         if (body.home_lat is None) != (body.home_lon is None):
             raise HTTPException(422, "Indica latitud y longitud, o deja las dos vacías")
         return await radio.apply_settings(body.model_dump())
+
+    scan_lock = asyncio.Lock()
+
+    @app.post("/api/scan")
+    async def scan_nodes(body: ScanBody):
+        """Busca nodos Meshtastic en la red local (tarda unos segundos)."""
+        if scan_lock.locked():
+            raise HTTPException(409, "Ya hay una búsqueda en marcha")
+        async with scan_lock:
+            host = radio.cfg.node.host
+            ips = [host]
+            with contextlib.suppress(OSError):
+                ips = await asyncio.to_thread(lambda: [socket.gethostbyname(host)])
+            nets = await asyncio.to_thread(netscan.local_networks, ips)
+            # Al nodo conectado no se le saluda (le quitaríamos la conexión a LoraData): sus datos, de la base.
+            skip = {}
+            if radio.state == "connected" and radio.cfg.node.port == body.port and radio.my_num is not None:
+                me = store.node(radio.my_num) or {}
+                known = {k: me.get(k) for k in ("long_name", "short_name", "hw_model")}
+                skip = {ip: {"num": radio.my_num, "id": me.get("id"), **known} for ip in ips}
+            found = await netscan.scan(nets, body.port, skip)
+            return {"networks": [str(n) for n in nets], "port": body.port, "nodes": found}
 
     @app.get("/api/events")
     async def events(request: Request):
