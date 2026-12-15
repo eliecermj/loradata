@@ -696,6 +696,73 @@ $("scan-list").addEventListener("click", (ev) => {
   $("s-host").focus();
 });
 
+// ---- canales del nodo ------------------------------------------------------------
+const CRYPTO = { none: "Sin cifrar", default: "Clave pública por defecto", simple: "Clave pública simple",
+  aes128: "AES-128 (privado)", aes256: "AES-256 (privado)", custom: "Clave propia" };
+function renderChannels(rows) {
+  const used = rows.filter((c) => c.role !== "disabled");
+  $("ch-rows").innerHTML = used.map((c) => `<tr>
+    <td>${c.index}</td><td><b>${esc(c.name || "—")}</b></td>
+    <td>${c.role === "primary" ? "Principal" : "Secundario"}</td>
+    <td>${esc(CRYPTO[c.crypto] || c.crypto)}</td>
+    <td>${c.psk ? `<button type="button" data-copy="${esc(c.psk)}" title="Copiar la clave para ponerla en otro nodo">Copiar clave</button>` : "—"}</td>
+    <td>${c.role === "primary" ? "" : `<button type="button" class="danger" data-del="${c.index}" data-name="${esc(c.name)}">Quitar</button>`}</td>
+  </tr>`).join("");
+  const free = rows.length - used.length;
+  $("ch-msg").className = "muted small";
+  $("ch-msg").textContent = `${used.length} de ${rows.length} canales en uso${free ? "" : " · no queda hueco para añadir otro"}.`;
+  $("ch-add").disabled = !free;
+}
+async function loadChannels() {
+  try {
+    renderChannels(await api("/api/channels"));
+  } catch (e) {
+    $("ch-rows").innerHTML = "";
+    $("ch-msg").className = "small err"; $("ch-msg").textContent = e.message;
+  }
+}
+$("ch-key").addEventListener("change", () => {
+  const custom = $("ch-key").value === "custom";
+  $("ch-psk-l").hidden = !custom; $("ch-psk").required = custom;
+});
+$("ch-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const msg = $("ch-add-msg");
+  const body = { name: $("ch-name").value.trim(), key: $("ch-key").value, psk: $("ch-psk").value.trim() || null };
+  $("ch-add").disabled = true;
+  msg.className = "small muted"; msg.textContent = "Guardando en el nodo…";
+  try {
+    const r = await api("/api/channels", { method: "POST", body: JSON.stringify(body) });
+    renderChannels(r.channels);
+    msg.className = "small ok-txt"; msg.textContent = `Canal «${body.name}» añadido como canal ${r.index}.`;
+    $("ch-form").reset(); $("ch-psk-l").hidden = true; $("ch-psk").required = false;
+  } catch (e) {
+    msg.className = "small err"; msg.textContent = e.message;
+    $("ch-add").disabled = false;
+  }
+});
+$("ch-rows").addEventListener("click", async (ev) => {
+  const copy = ev.target.closest("button[data-copy]");
+  if (copy) {
+    try { await navigator.clipboard.writeText(copy.dataset.copy); copy.textContent = "Copiada"; }
+    catch { prompt("Copia la clave:", copy.dataset.copy); }
+    setTimeout(() => { copy.textContent = "Copiar clave"; }, 2000);
+    return;
+  }
+  const del = ev.target.closest("button[data-del]");
+  if (!del) return;
+  if (!confirm(`¿Quitar el canal «${del.dataset.name}» del nodo?\n\nDejarás de recibir y enviar por él. Los mensajes ya guardados se conservan en LoraData.`)) return;
+  del.disabled = true;
+  $("ch-msg").className = "small muted"; $("ch-msg").textContent = "Guardando en el nodo…";
+  try {
+    renderChannels((await api(`/api/channels/${del.dataset.del}`, { method: "DELETE" })).channels);
+    $("ch-msg").className = "small ok-txt"; $("ch-msg").textContent = `Canal «${del.dataset.name}» quitado.`;
+  } catch (e) {
+    $("ch-msg").className = "small err"; $("ch-msg").textContent = e.message;
+    del.disabled = false;
+  }
+});
+
 // ---- eventos en vivo -----------------------------------------------------------
 function connectEvents() {
   const es = new EventSource("/api/events");
@@ -740,6 +807,7 @@ function showTab(name) {
   if (name === "chat") markRead();
   if (name === "sistema") loadLocal().catch(() => {});
   if (name === "sistema") loadSettings().catch((e) => { $("s-msg").className = "small err"; $("s-msg").textContent = e.message; });
+  if (name === "canales") loadChannels();
   if (name === "mapa") showMap().catch((e) => { $("m-shown").textContent = "No se puede cargar el mapa: " + e.message; });
 }
 document.querySelector(".tabs").addEventListener("click", (e) => { const b = e.target.closest("button[data-tab]"); if (b) showTab(b.dataset.tab); });
@@ -783,7 +851,7 @@ setInterval(() => { if (S.tab === "sistema" && !document.hidden) loadLocal().cat
     $("pill-txt").textContent = "Error: " + e.message;
   }
   const h = decodeURIComponent(location.hash.slice(1));
-  if (["nodos", "mapa", "sistema"].includes(h)) showTab(h);
+  if (["nodos", "mapa", "canales", "sistema"].includes(h)) showTab(h);
   const start = /^(ch|dm):\d+$/.test(h) ? h : `ch:${(S.status?.channels || [{ index: 0 }])[0]?.index ?? 0}`;
   if (window.matchMedia("(min-width: 761px)").matches || /^(ch|dm):/.test(h)) await openConv(start, /^(ch|dm):/.test(h)).catch(() => {});
   else { S.conv = start; renderConvs(); }

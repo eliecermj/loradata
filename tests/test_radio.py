@@ -1,3 +1,4 @@
+import base64
 import asyncio
 import time
 from types import SimpleNamespace as NS
@@ -457,3 +458,61 @@ def test_prune_old_nodes_keeps_me_favorites_and_message_authors():
     assert r["deleted"] >= 2 and r["nodes"] == len(left)
     store.upsert_node(1006, last_heard=now - 3 * 86400)
     assert store.prune_nodes(now - 86400) == 2          # sin lista de excepciones: el 1006 y este nodo
+
+
+class FakeNode:
+    """localNode con canales protobuf reales, que guarda lo que se escribe."""
+    def __init__(self, fail=False):
+        from meshtastic.protobuf import channel_pb2
+        self.channels = [channel_pb2.Channel(index=i) for i in range(8)]
+        self.channels[0].role = channel_pb2.Channel.Role.PRIMARY
+        self.channels[0].settings.psk = b"\x01"
+        self.channels[1].role = channel_pb2.Channel.Role.SECONDARY
+        self.channels[1].settings.name = "Iberia"
+        self.channels[1].settings.psk = bytes(range(32))
+        self.localConfig = NS(lora=NS(use_preset=True, modem_preset=0))
+        self.written, self.fail = [], fail
+
+    def getChannelByChannelIndex(self, i):
+        return self.channels[i] if 0 <= i < len(self.channels) else None
+
+    def _getAdminChannelIndex(self):
+        return 0
+
+    def writeChannel(self, i, adminIndex=0):
+        if self.fail:
+            raise RuntimeError("sin respuesta")
+        self.written.append((i, self.channels[i].SerializeToString()))
+
+
+def test_channels_add_and_remove_keep_indexes():
+    radio, store, fake = make()
+    fake.localNode = node = FakeNode()
+    radio.last_rx = time.time()
+    radio.handle_packet(text_pkt(PEER, BROADCAST, "en el canal 2 antiguo", 5, channel=2))   # historial en el hueco 2
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        slots = c.get("/api/channels").json()
+        assert [s["crypto"] for s in slots[:2]] == ["default", "aes256"] and slots[2]["role"] == "disabled"
+        r = c.post("/api/channels", json={"name": "Familia", "key": "random"}).json()
+        assert r["index"] == 3                                  # el 2 tiene mensajes guardados: se salta
+        assert len(node.channels[3].settings.psk) == 32 and node.written[-1][0] == 3
+        assert {"index": 3, "name": "Familia", "role": "secondary"} in radio.channels
+        assert c.post("/api/channels", json={"name": "familia"}).status_code == 409        # repetido
+        assert c.post("/api/channels", json={"name": "Club", "key": "custom", "psk": "no-base64"}).status_code == 422
+        assert c.post("/api/channels", json={"name": "Demasiado largo"}).status_code == 422
+        key = base64.b64encode(bytes(16)).decode()
+        assert c.post("/api/channels", json={"name": "Club", "key": "custom", "psk": key}).json()["index"] == 4
+        assert c.delete("/api/channels/0").status_code == 422
+        r = c.delete("/api/channels/1").json()
+        assert node.channels[1].role == 0 and node.channels[3].settings.name == "Familia"    # no se mueve nada
+        assert [s["index"] for s in r["channels"] if s["role"] != "disabled"] == [0, 3, 4]
+        assert c.delete("/api/channels/1").status_code == 409
+
+
+async def test_channel_write_failure_restores_channel():
+    radio, store, fake = make()
+    fake.localNode = node = FakeNode(fail=True)
+    radio.last_rx = time.time()
+    with pytest.raises(SendError):
+        await radio.remove_channel(1)
+    assert node.channels[1].role == 2 and node.channels[1].settings.name == "Iberia"

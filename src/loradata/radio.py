@@ -11,6 +11,7 @@ cliente web del propio nodo le quitarán la conexión (y LoraData la recuperará
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -62,6 +63,15 @@ def _preset_name(iface) -> str | None:
         return "".join(w.capitalize() for w in name.split("_"))
     except Exception:
         return None
+
+
+def psk_kind(psk: bytes) -> str:
+    """Tipo de cifrado de un canal según su clave: sin cifrar, la clave pública por defecto, o AES propia."""
+    if not psk:
+        return "none"
+    if len(psk) == 1:
+        return "default" if psk[0] == 1 else "simple"
+    return "aes128" if len(psk) == 16 else "aes256" if len(psk) == 32 else "custom"
 
 
 SCREEN_OFF_SECS = 1   # Meshtastic no tiene «apagar ya»: la pantalla se apaga 1 s después de cada aviso
@@ -297,20 +307,11 @@ class Radio:
             self.store.kv_set("telemetry", "{}")
             self.store.clear_battery()
         self.firmware = getattr(getattr(iface, "metadata", None), "firmware_version", None) or None
-        preset = _preset_name(iface)
-        chans = []
-        for ch in getattr(iface.localNode, "channels", None) or []:
-            role = ROLES.get(int(ch.role))
-            if not role:
-                continue
-            name = ch.settings.name or (preset if role == "primary" else "") or f"Canal {ch.index}"
-            chans.append({"index": int(ch.index), "name": name, "role": role})
-        self.channels = chans
+        self._read_channels(iface)
         self.radio_info = _radio_info(iface)
         mine = next((i for i in (iface.nodes or {}).values() if i.get("num") == self.my_num), None)
         if mine and mine.get("deviceMetrics") and "deviceMetrics" not in self.telemetry:
             self.telemetry["deviceMetrics"] = {**mine["deviceMetrics"], "_t": mine.get("lastHeard") or time.time()}
-        self.store.kv_set("channels", json.dumps(chans, ensure_ascii=False))
         if self.my_num is not None:
             self.store.kv_set("my_num", str(self.my_num))
         n = 0
@@ -320,7 +321,7 @@ class Radio:
         me = self.store.node(self.my_num) if self.my_num is not None else None
         log.info("Conectado con %s (%s, firmware %s): %d canales, %d nodos conocidos",
                  (me or {}).get("long_name") or "?", node_id(self.my_num or 0), self.firmware,
-                 len(chans), n)
+                 len(self.channels), n)
         self._emit("status", self.status())
         self._emit("nodes", None)
 
@@ -586,6 +587,88 @@ class Radio:
         self.radio_info["screen_on_secs"] = new
         self._emit("local", self.local_info())
         return self.local_info()
+
+    # ---- canales del nodo -------------------------------------------------------------
+    def _read_channels(self, iface) -> None:
+        """Canales activos del nodo, tal como los usa el chat (índice, nombre y rol)."""
+        preset = _preset_name(iface)
+        chans = []
+        for ch in getattr(iface.localNode, "channels", None) or []:
+            role = ROLES.get(int(ch.role))
+            if not role:
+                continue
+            name = ch.settings.name or (preset if role == "primary" else "") or f"Canal {ch.index}"
+            chans.append({"index": int(ch.index), "name": name, "role": role})
+        self.channels = chans
+        self.store.kv_set("channels", json.dumps(chans, ensure_ascii=False))
+
+    def channel_slots(self) -> list[dict[str, Any]]:
+        """Los 8 huecos de canal del nodo, con el tipo de cifrado y la clave (base64) de los activos."""
+        if self.iface is None or self.state != "connected":
+            raise SendError("No hay conexión con el nodo")
+        preset = _preset_name(self.iface)
+        out = []
+        for ch in self.iface.localNode.channels or []:
+            role = ROLES.get(int(ch.role))
+            psk = bytes(ch.settings.psk)
+            out.append({
+                "index": int(ch.index), "role": role or "disabled",
+                "name": ch.settings.name or (preset if role == "primary" else "") or "",
+                "crypto": None if not role else psk_kind(psk),
+                "psk": base64.b64encode(psk).decode() if role else None,
+            })
+        return out
+
+    async def add_channel(self, name: str, psk: bytes) -> dict[str, Any]:
+        """Añade un canal secundario en un hueco libre. Se prefiere un hueco sin mensajes guardados, para que el
+        canal nuevo no herede el historial de uno que se quitó."""
+        await self._ensure_fresh()
+        node = self.iface.localNode
+        names = {c.settings.name.lower() for c in node.channels if int(c.role) and c.settings.name}
+        if name.lower() in names:
+            raise SendError(f"Ya hay un canal llamado «{name}»")
+        free = [c for c in node.channels if int(c.role) == 0 and int(c.index) > 0]
+        if not free:
+            raise SendError("El nodo ya tiene los 8 canales ocupados: quita uno antes")
+        used = self.store.channels_with_messages()
+        ch = next((c for c in free if int(c.index) not in used), free[0])
+        idx = int(ch.index)
+        from meshtastic.protobuf import channel_pb2
+        before = ch.SerializeToString()
+        ch.role = channel_pb2.Channel.Role.SECONDARY
+        ch.settings.Clear()
+        ch.settings.name = name
+        ch.settings.psk = psk
+        await self._write_channel(node, idx, before)
+        log.warning("Canal añadido en el nodo: %s «%s» (%s)", idx, name, psk_kind(psk))
+        return {"index": idx}
+
+    async def remove_channel(self, idx: int) -> None:
+        """Quita un canal secundario. Se desactiva en su sitio, sin mover los demás: así los mensajes guardados
+        de cada canal siguen en su conversación."""
+        await self._ensure_fresh()
+        node = self.iface.localNode
+        ch = node.getChannelByChannelIndex(idx)
+        if ch is None or int(ch.role) == 0:
+            raise SendError("Ese canal no existe")
+        if ROLES.get(int(ch.role)) == "primary":
+            raise SendError("El canal principal no se puede quitar")
+        name = ch.settings.name
+        before = ch.SerializeToString()
+        ch.role = 0
+        ch.settings.Clear()
+        await self._write_channel(node, idx, before)
+        log.warning("Canal quitado del nodo: %s «%s»", idx, name)
+
+    async def _write_channel(self, node, idx: int, before: bytes) -> None:
+        ch = node.channels[idx]
+        try:
+            await asyncio.wait_for(asyncio.to_thread(node.writeChannel, idx, node._getAdminChannelIndex()), 30)
+        except Exception as e:
+            ch.ParseFromString(before)                  # se deja como estaba
+            raise SendError(f"El nodo no ha aceptado el cambio de canal: {e}") from e
+        self._read_channels(self.iface)
+        self._emit("status", self.status())
 
     async def reboot(self, seconds: int = 5) -> None:
         await self._ensure_fresh()

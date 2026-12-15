@@ -18,6 +18,7 @@
     <button data-tab="chat" role="tab" aria-selected="true">Mensajes</button>
     <button data-tab="nodos" role="tab" aria-selected="false">Nodos <span class="count" id="n-count"></span></button>
     <button data-tab="mapa" role="tab" aria-selected="false">Mapa</button>
+    <button data-tab="canales" role="tab" aria-selected="false">Canales</button>
     <button data-tab="sistema" role="tab" aria-selected="false">Sistema</button>
   </nav>
   <span class="pill" id="pill"><i></i><span id="pill-txt">Cargando…</span></span>
@@ -89,6 +90,34 @@
     <details id="m-leg-d"><summary>Leyenda</summary><div class="legend" id="m-legend"></div></details>
     <div class="muted small" id="m-shown"></div>
   </div>
+</main>
+
+<!-- ============================== CANALES ============================== -->
+<main class="tab" id="tab-canales" hidden>
+  <div class="card">
+    <h2>Canales del nodo</h2>
+    <table class="nodes chans">
+      <thead><tr><th>Nº</th><th>Nombre</th><th>Tipo</th><th>Cifrado</th><th>Clave</th><th></th></tr></thead>
+      <tbody id="ch-rows"></tbody>
+    </table>
+    <p class="muted small" id="ch-msg" role="status"></p>
+  </div>
+  <form class="card settings" id="ch-form" autocomplete="off">
+    <h2>Añadir canal</h2>
+    <div class="fields">
+      <label>Nombre<input id="ch-name" required maxlength="11" placeholder="Familia" spellcheck="false"></label>
+      <label>Cifrado<select id="ch-key">
+        <option value="random">Clave nueva aleatoria (AES-256, privado)</option>
+        <option value="custom">Clave de un canal existente (base64)</option>
+        <option value="default">Clave pública por defecto</option>
+        <option value="none">Sin cifrar</option>
+      </select></label>
+      <label id="ch-psk-l" hidden>Clave (base64)<input id="ch-psk" placeholder="16 o 32 bytes en base64" spellcheck="false"></label>
+    </div>
+    <p class="muted small">Para hablar con otros nodos por un canal, todos tienen que tenerlo con el mismo nombre y la
+      misma clave. Para unirte a un canal que ya existe, copia su clave desde otro nodo. El cambio se guarda en el nodo al momento.</p>
+    <div class="actions"><button type="submit" id="ch-add">Añadir canal</button><span class="small" id="ch-add-msg" role="status"></span></div>
+  </form>
 </main>
 
 <!-- ============================== SISTEMA ============================== -->

@@ -7,10 +7,14 @@ import contextlib
 import ipaddress
 import json
 import logging
+import base64
+import binascii
+import os
 import re
 import socket
 import time
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -42,6 +46,12 @@ class SettingsBody(BaseModel):
 
 class ScanBody(BaseModel):
     port: int = Field(4403, ge=1, le=65535)
+
+
+class ChannelBody(BaseModel):
+    name: str = Field(min_length=1, max_length=11)
+    key: Literal["random", "default", "none", "custom"] = "random"
+    psk: str | None = None                      # base64, solo con key="custom"
 
 
 class PruneBody(BaseModel):
@@ -99,6 +109,47 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
     @app.get("/api/nodes")
     async def nodes():
         return store.nodes()
+
+    @app.get("/api/channels")
+    async def channels():
+        try:
+            return radio.channel_slots()
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/channels")
+    async def add_channel(body: ChannelBody):
+        name = body.name.strip()
+        if not name or len(name.encode()) > 11:
+            raise HTTPException(422, "El nombre admite como mucho 11 bytes (cada letra con tilde o ñ ocupa 2)")
+        if body.key == "random":
+            psk = os.urandom(32)
+        elif body.key == "default":
+            psk = b"\x01"
+        elif body.key == "none":
+            psk = b""
+        else:
+            try:
+                psk = base64.b64decode((body.psk or "").strip(), validate=True)
+            except (binascii.Error, ValueError):
+                psk = None
+            if psk is None or len(psk) not in (1, 16, 32):
+                raise HTTPException(422, "La clave debe ser base64 de 16 o 32 bytes (AES-128 o AES-256)")
+        try:
+            r = await radio.add_channel(name, psk)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+        return {**r, "channels": radio.channel_slots()}
+
+    @app.delete("/api/channels/{index}")
+    async def remove_channel(index: int):
+        if not 1 <= index <= 7:
+            raise HTTPException(422, "El canal principal (0) no se puede quitar")
+        try:
+            await radio.remove_channel(index)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+        return {"channels": radio.channel_slots()}
 
     @app.post("/api/nodes/prune")
     async def prune_nodes(body: PruneBody):

@@ -140,6 +140,10 @@ class Store:
             return cur.rowcount
 
     # ---- mensajes ------------------------------------------------------------------
+    def channels_with_messages(self) -> set[int]:
+        rows = self._q("SELECT DISTINCT channel FROM messages WHERE conv LIKE 'ch:%'")
+        return {r["channel"] for r in rows}
+
     def add_message(self, **m: Any) -> dict[str, Any] | None:
         """Guarda un mensaje. Devuelve la fila, o None si ya existía (el mismo paquete llega repetido)."""
         m = {k: m.get(k) for k in MSG_FIELDS}
