@@ -516,3 +516,28 @@ async def test_channel_write_failure_restores_channel():
     with pytest.raises(SendError):
         await radio.remove_channel(1)
     assert node.channels[1].role == 2 and node.channels[1].settings.name == "Iberia"
+
+
+def test_favorites_set_on_node_and_synced_on_connect():
+    radio, store, fake = make()
+    fake.localNode = node = FakeNode()
+    calls = []
+    node.setFavorite = lambda n: calls.append(("set", n))
+    node.removeFavorite = lambda n: calls.append(("remove", n))
+    fake.nodesByNum = {PEER: {"num": PEER}}
+    radio.last_rx = time.time()
+    store.upsert_node(1234, long_name="olvidado por el nodo")
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        r = c.put(f"/api/nodes/{PEER}/favorite", json={"favorite": True})
+        assert r.status_code == 200 and r.json()["favorite"] == 1 and calls == [("set", PEER)]
+        assert fake.nodesByNum[PEER]["isFavorite"] is True
+        assert c.put(f"/api/nodes/{PEER}/favorite", json={"favorite": False}).json()["favorite"] == 0
+        assert calls[-1] == ("remove", PEER)
+        assert c.put("/api/nodes/1234/favorite", json={"favorite": True}).status_code == 409   # no está en el nodo
+        assert c.put(f"/api/nodes/{ME}/favorite", json={"favorite": True}).status_code == 409
+        assert c.put("/api/nodes/999/favorite", json={"favorite": True}).status_code == 404
+    # al conectar, los favoritos son exactamente los que dice el nodo
+    store.upsert_node(1234, favorite=1)
+    fake.nodes["!9ea1b070"]["isFavorite"] = True
+    radio._on_connected(fake)
+    assert store.node(PEER)["favorite"] == 1 and store.node(1234)["favorite"] == 0

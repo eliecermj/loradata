@@ -126,6 +126,13 @@ class Store:
     def nodes(self) -> list[dict[str, Any]]:
         return self._q("SELECT * FROM nodes ORDER BY last_heard IS NULL, last_heard DESC")
 
+    def set_favorites(self, nums: set[int]) -> None:
+        """Deja como favoritos exactamente estos nodos."""
+        nums = sorted(nums)
+        inside = f"num IN ({','.join('?' * len(nums))})" if nums else "0"
+        with self._lock:
+            self._db.execute(f"UPDATE nodes SET favorite = CASE WHEN {inside} THEN 1 ELSE 0 END", nums)
+
     def prune_nodes(self, before: int, keep: set[int] = frozenset()) -> int:
         """Borra los nodos no oídos desde `before` (epoch s). Se conservan los de `keep`, los favoritos y los que
         aparecen en algún mensaje (para que el chat siga mostrando sus nombres). Devuelve cuántos ha borrado."""

@@ -315,9 +315,14 @@ class Radio:
         if self.my_num is not None:
             self.store.kv_set("my_num", str(self.my_num))
         n = 0
+        favs = set()
         for info in (iface.nodes or {}).values():
             self._update_node_from_db(info)
             n += 1
+            if info.get("isFavorite") and info.get("num") is not None:
+                favs.add(int(info["num"]))
+        if n:                                     # los favoritos son los del nodo: se quitan los que ya no lo son
+            self.store.set_favorites(favs)
         me = self.store.node(self.my_num) if self.my_num is not None else None
         log.info("Conectado con %s (%s, firmware %s): %d canales, %d nodos conocidos",
                  (me or {}).get("long_name") or "?", node_id(self.my_num or 0), self.firmware,
@@ -339,8 +344,7 @@ class Radio:
             **_pos_fields(pos),
             battery=dm.get("batteryLevel"), voltage=dm.get("voltage"), ch_util=dm.get("channelUtilization"),
             air_util=dm.get("airUtilTx"), uptime=dm.get("uptimeSeconds"),
-            snr=info.get("snr"), hops=info.get("hopsAway"), last_heard=info.get("lastHeard"),
-            favorite=1 if info.get("isFavorite") else None)
+            snr=info.get("snr"), hops=info.get("hopsAway"), last_heard=info.get("lastHeard"))
 
     # ---- eventos desde los hilos de la librería -----------------------------------
     def _on_receive(self, packet, interface=None) -> None:
@@ -492,7 +496,7 @@ class Radio:
             "state": self.state, "connected": self.state == "connected",
             "host": self.cfg.node.host, "port": self.cfg.node.port,
             "since": self.connected_since, "last_rx": self.last_rx, "error": self.last_error,
-            "firmware": self.firmware, "channels": self.channels, "home": self.home(me), **self.store.counts(), "max_bytes": self.cfg.messages.max_bytes,
+            "firmware": self.firmware, "role": self.radio_info.get("role"), "channels": self.channels, "home": self.home(me), **self.store.counts(), "max_bytes": self.cfg.messages.max_bytes,
             "me": {"num": self.my_num, "id": node_id(self.my_num) if self.my_num is not None else None,
                    "long_name": (me or {}).get("long_name"), "short_name": (me or {}).get("short_name")},
         }
@@ -587,6 +591,30 @@ class Radio:
         self.radio_info["screen_on_secs"] = new
         self._emit("local", self.local_info())
         return self.local_info()
+
+    # ---- favoritos -------------------------------------------------------------------
+    async def set_favorite(self, num: int, favorite: bool) -> dict[str, Any]:
+        """Marca o desmarca un nodo como favorito en el propio nodo, que es donde tiene efecto: el firmware no lo
+        borra nunca de su memoria y, con el rol CLIENT_BASE, reenvía sus paquetes como un router."""
+        await self._ensure_fresh()
+        iface = self.iface
+        if num == self.my_num:
+            raise SendError("Este nodo no puede ser favorito de sí mismo")
+        info = (getattr(iface, "nodesByNum", None) or {}).get(num)
+        if info is None:
+            raise SendError("Ese nodo ya no está en la memoria del nodo (guarda 250 y borra los más antiguos). "
+                            "Podrás marcarlo en cuanto se vuelva a oír.")
+        node = iface.localNode
+        try:
+            await asyncio.wait_for(asyncio.to_thread(node.setFavorite if favorite else node.removeFavorite, num), 30)
+        except Exception as e:
+            raise SendError(f"El nodo no ha aceptado el cambio: {e}") from e
+        info["isFavorite"] = favorite
+        self.store.upsert_node(num, favorite=1 if favorite else 0)
+        log.warning("Nodo %s %s favoritos", node_id(num), "añadido a" if favorite else "quitado de")
+        row = self.store.node(num)
+        self._emit("node", row)
+        return row
 
     # ---- canales del nodo -------------------------------------------------------------
     def _read_channels(self, iface) -> None:

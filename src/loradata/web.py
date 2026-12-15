@@ -54,6 +54,10 @@ class ChannelBody(BaseModel):
     psk: str | None = None                      # base64, solo con key="custom"
 
 
+class FavoriteBody(BaseModel):
+    favorite: bool
+
+
 class PruneBody(BaseModel):
     max_age_s: int = Field(86400, ge=3600)
 
@@ -150,6 +154,15 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
         except SendError as e:
             raise HTTPException(409, str(e)) from None
         return {"channels": radio.channel_slots()}
+
+    @app.put("/api/nodes/{num}/favorite")
+    async def favorite(num: int, body: FavoriteBody):
+        if store.node(num) is None:
+            raise HTTPException(404, "Nodo desconocido")
+        try:
+            return await radio.set_favorite(num, body.favorite)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
 
     @app.post("/api/nodes/prune")
     async def prune_nodes(body: PruneBody):

@@ -128,6 +128,9 @@ table.nodes { width: 100%; border-collapse: collapse; font-size: 14px; }
 .n-n { font-weight: 600; } .n-id { color: var(--muted); font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
 .nodes td button { background: none; border: 1px solid var(--line); border-radius: 8px; padding: 3px 10px; cursor: pointer; white-space: nowrap; }
 .nodes td button:hover { border-color: var(--accent); }
+.nodes .fav { background: none; border: 0; padding: 0 6px 0 0; cursor: pointer; font-size: 17px; line-height: 1; color: var(--muted); vertical-align: -1px; }
+.nodes .fav:hover { color: #f2c230; } .nodes .fav[aria-pressed="true"] { color: #f2c230; } .nodes .fav[disabled] { opacity: .4; cursor: wait; }
+#n-fav-txt { margin: 8px 0 0; }
 .me { color: var(--accent); font-size: 11px; margin-left: 6px; }
 
 /* ---- mapa ---- */

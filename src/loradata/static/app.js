@@ -287,7 +287,8 @@ function renderNodes() {
   const age = +$("n-age").value;
   const now = Date.now() / 1000;
   const all = [...S.nodes.values()];
-  let rows = all.filter((n) => (!age || (n.last_heard && now - n.last_heard <= age) || n.num === myNum()) &&
+  const favOnly = $("n-fav").checked;
+  let rows = all.filter((n) => (favOnly ? n.favorite : (!age || (n.last_heard && now - n.last_heard <= age) || n.num === myNum())) &&
     (!q || [n.long_name, n.short_name, n.id, n.hw_model].some((v) => v && String(v).toLowerCase().includes(q))));
   const { k, asc } = S.sort;
   rows.sort((a, b) => {
@@ -299,7 +300,7 @@ function renderNodes() {
     return asc ? r : -r;
   });
   $("n-body").innerHTML = rows.map((n) => `<tr>
-    <td><div class="n-n">${esc(n.long_name || n.id)}${n.num === myNum() ? '<span class="me">este nodo</span>' : ""}</div>
+    <td><div class="n-n">${n.num === myNum() ? "" : `<button class="fav" data-fav="${n.num}" aria-pressed="${!!n.favorite}" title="${n.favorite ? "Quitar de favoritos" : "Marcar como favorito en el nodo"}" aria-label="Favorito">${n.favorite ? "★" : "☆"}</button>`}${esc(n.long_name || n.id)}${n.num === myNum() ? '<span class="me">este nodo</span>' : ""}</div>
         <div class="n-id">${esc(n.id || hex(n.num))}${n.short_name ? " · " + esc(n.short_name) : ""}</div></td>
     <td class="hw">${esc(n.hw_model || "—")}</td>
     <td title="${n.last_heard ? esc(new Date(n.last_heard * 1000).toLocaleString("es-ES")) : ""}">${ago(n.last_heard)}</td>
@@ -309,6 +310,10 @@ function renderNodes() {
     <td class="num bat">${n.battery != null ? (n.battery > 100 ? "USB" : n.battery + " %") : "—"}</td>
     <td>${n.num === myNum() ? "" : `<button data-dm="${n.num}">Mensaje</button>`}</td></tr>`).join("");
   $("n-shown").textContent = `${rows.length} de ${all.length} nodos`;
+  const favs = all.filter((n) => n.favorite).length, role = S.status?.role;
+  $("n-fav-txt").textContent = `★ ${favs} favorito${favs === 1 ? "" : "s"}, guardados en el nodo: no los borra nunca de su memoria` +
+    (role === "CLIENT_BASE" ? " y, con su rol CLIENT_BASE, reenvía siempre sus paquetes como un router."
+      : `. Con el rol ${role || "actual"} no se reenvían de forma distinta: eso solo lo hace el rol CLIENT_BASE.`);
   $("n-count").textContent = all.length ? all.length : "";
   document.querySelectorAll(".nodes th[data-k]").forEach((th) => {
     th.classList.toggle("sorted", th.dataset.k === k);
@@ -830,6 +835,21 @@ $("text").addEventListener("keydown", (e) => {
 });
 $("n-q").addEventListener("input", renderNodes);
 $("n-age").addEventListener("change", renderNodes);
+$("n-fav").addEventListener("change", renderNodes);
+$("n-body").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-fav]");
+  if (!b) return;
+  const num = +b.dataset.fav, n = S.nodes.get(num), fav = !n?.favorite;
+  b.disabled = true;
+  try {
+    const row = await api(`/api/nodes/${num}/favorite`, { method: "PUT", body: JSON.stringify({ favorite: fav }) });
+    S.nodes.set(num, enrich(row));
+    renderNodes();
+  } catch (e) {
+    b.disabled = false;
+    alert(e.message);
+  }
+});
 $("m-age").addEventListener("change", renderMap);
 $("m-links").addEventListener("change", renderMap);
 document.querySelector(".nodes thead").addEventListener("click", (e) => {
