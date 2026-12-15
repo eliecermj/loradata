@@ -592,10 +592,36 @@ class Radio:
         self._emit("local", self.local_info())
         return self.local_info()
 
+    # ---- rol del nodo ------------------------------------------------------------------
+    ROLES_EDITABLE = ("CLIENT", "CLIENT_MUTE", "CLIENT_BASE", "CLIENT_HIDDEN", "ROUTER_LATE", "ROUTER",
+                      "TRACKER", "SENSOR")
+
+    async def set_role(self, role: str) -> dict[str, Any]:
+        """Cambia el rol del nodo (Config.DeviceConfig.role). El nodo se reinicia para aplicarlo."""
+        from meshtastic.protobuf import config_pb2
+        await self._ensure_fresh()
+        node = self.iface.localNode
+        device = node.localConfig.device
+        current = _enum_name(config_pb2.Config.DeviceConfig.Role, device.role)
+        if role == current:
+            return self.local_info()
+        old = device.role
+        device.role = config_pb2.Config.DeviceConfig.Role.Value(role)
+        log.warning("Rol del nodo: %s → %s (el nodo se reinicia)", current, role)
+        try:
+            await asyncio.wait_for(asyncio.to_thread(node.writeConfig, "device"), 30)
+        except Exception as e:
+            device.role = old
+            raise SendError(f"El nodo no ha aceptado el cambio de rol: {e}") from e
+        self.radio_info["role"] = role
+        self._emit("local", self.local_info())
+        self._emit("status", self.status())
+        return self.local_info()
+
     # ---- favoritos -------------------------------------------------------------------
     async def set_favorite(self, num: int, favorite: bool) -> dict[str, Any]:
         """Marca o desmarca un nodo como favorito en el propio nodo, que es donde tiene efecto: el firmware no lo
-        borra nunca de su memoria y, con el rol CLIENT_BASE, reenvía sus paquetes como un router."""
+        borra nunca de su memoria y, con el rol CLIENT_BASE, reenvía sus paquetes como un router tardío."""
         await self._ensure_fresh()
         iface = self.iface
         if num == self.my_num:

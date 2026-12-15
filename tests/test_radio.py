@@ -541,3 +541,26 @@ def test_favorites_set_on_node_and_synced_on_connect():
     fake.nodes["!9ea1b070"]["isFavorite"] = True
     radio._on_connected(fake)
     assert store.node(PEER)["favorite"] == 1 and store.node(1234)["favorite"] == 0
+
+
+async def test_set_role_writes_device_config():
+    from meshtastic.protobuf import config_pb2
+    radio, store, fake = make()
+    fake.localNode = node = FakeNode()
+    from meshtastic.protobuf import localonly_pb2
+    node.localConfig = localonly_pb2.LocalConfig()
+    written = []
+    node.writeConfig = lambda seg: written.append((seg, node.localConfig.device.role))
+    radio.last_rx = time.time()
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        assert c.put("/api/node/role", json={"role": "REPEATER"}).status_code == 422
+        r = c.put("/api/node/role", json={"role": "CLIENT_BASE"})
+        assert r.status_code == 200 and r.json()["radio"]["role"] == "CLIENT_BASE"
+        assert written == [("device", config_pb2.Config.DeviceConfig.Role.CLIENT_BASE)]
+        assert c.get("/api/status").json()["role"] == "CLIENT_BASE"
+    def fail(seg):
+        raise RuntimeError("sin respuesta")
+    node.writeConfig = fail
+    with pytest.raises(SendError):
+        await radio.set_role("ROUTER_LATE")
+    assert node.localConfig.device.role == config_pb2.Config.DeviceConfig.Role.CLIENT_BASE

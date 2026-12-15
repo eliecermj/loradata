@@ -312,7 +312,7 @@ function renderNodes() {
   $("n-shown").textContent = `${rows.length} de ${all.length} nodos`;
   const favs = all.filter((n) => n.favorite).length, role = S.status?.role;
   $("n-fav-txt").textContent = `★ ${favs} favorito${favs === 1 ? "" : "s"}, guardados en el nodo: no los borra nunca de su memoria` +
-    (role === "CLIENT_BASE" ? " y, con su rol CLIENT_BASE, reenvía siempre sus paquetes como un router."
+    (role === "CLIENT_BASE" ? " y, con su rol CLIENT_BASE, reenvía siempre sus paquetes como un Router tardío."
       : `. Con el rol ${role || "actual"} no se reenvían de forma distinta: eso solo lo hace el rol CLIENT_BASE.`);
   $("n-count").textContent = all.length ? all.length : "";
   document.querySelectorAll(".nodes th[data-k]").forEach((th) => {
@@ -506,6 +506,7 @@ const ENV_LABELS = {
 function renderLocal(L) {
   if (!L) return;
   S.local = L;
+  renderRole(L.radio?.role);
   const t = L.telemetry || {}, dm = t.deviceMetrics || {}, ls = t.localStats || {}, rep = L.report || {}, ra = L.radio || {};
   const pw = rep.power || {}, air = rep.airtime || {}, mem = rep.memory || {}, wifi = rep.wifi || {}, rad = rep.radio || {};
   const bat = dm.batteryLevel ?? (pw.battery_percent != null ? pw.battery_percent : null);
@@ -626,6 +627,50 @@ $("screen").addEventListener("click", async () => {
     msg.className = "small err"; msg.textContent = e.message;
   } finally {
     $("screen").disabled = false;
+  }
+});
+
+// ---- rol del nodo ------------------------------------------------------------------
+const ROLES = {
+  CLIENT: ["Cliente", "Lo normal: envía, recibe y reenvía los paquetes que no ha oído repetir a otro nodo."],
+  CLIENT_MUTE: ["Cliente silencioso", "Envía y recibe, pero no reenvía nada. Para nodos junto a otro que ya repite."],
+  CLIENT_BASE: ["Cliente base", "Como Cliente, pero reenvía siempre los paquetes de sus favoritos y los dirigidos a ellos, como un Router tardío. Pensado para la base de casa que da cobertura a tus nodos móviles."],
+  CLIENT_HIDDEN: ["Cliente oculto", "Solo emite lo imprescindible: no anuncia su información ni su posición."],
+  ROUTER_LATE: ["Router tardío", "Reenvía todos los paquetes, pero después de los demás nodos: solo cubre huecos. Para nodos fijos bien situados."],
+  ROUTER: ["Router", "Reenvía todo con prioridad. Solo para nodos en lugares muy altos y despejados: en un sitio normal empeora la malla."],
+  TRACKER: ["Rastreador", "Prioriza enviar su posición GPS."],
+  SENSOR: ["Sensor", "Prioriza enviar telemetría de sensores."],
+};
+function renderRole(cur) {
+  const sel = $("role");
+  if (!sel.dataset.ready || sel.dataset.cur !== cur) {
+    const keys = Object.keys(ROLES);
+    sel.innerHTML = keys.map((k) => `<option value="${k}">${esc(ROLES[k][0])} (${k})</option>`).join("") +
+      (cur && !keys.includes(cur) ? `<option value="${esc(cur)}" disabled>${esc(cur)} (no editable desde aquí)</option>` : "");
+    sel.value = cur || "CLIENT";
+    sel.dataset.ready = "1"; sel.dataset.cur = cur || "";
+  }
+  roleText();
+}
+function roleText() {
+  const v = $("role").value, cur = $("role").dataset.cur;
+  if (!cur) { $("role-txt").textContent = "Sin datos del nodo: hace falta estar conectado."; $("role-save").disabled = true; return; }
+  $("role-txt").textContent = (ROLES[v]?.[1] || "") + (v !== cur ? " Al cambiarlo, el nodo se reinicia y LoraData se reconecta sola." : "");
+  $("role-save").disabled = v === cur;
+}
+$("role").addEventListener("change", roleText);
+$("role-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const role = $("role").value, msg = $("role-msg");
+  if (!confirm(`¿Cambiar el rol del nodo a ${ROLES[role][0]} (${role})?\n\nEl nodo se reiniciará y estará unos segundos sin recibir ni reenviar.`)) return;
+  $("role-save").disabled = true;
+  msg.className = "small muted"; msg.textContent = "Enviando al nodo…";
+  try {
+    renderLocal(await api("/api/node/role", { method: "PUT", body: JSON.stringify({ role }) }));
+    msg.className = "small ok-txt"; msg.textContent = `Rol cambiado a ${ROLES[role][0]}. El nodo se reinicia; LoraData se reconectará sola.`;
+  } catch (e) {
+    msg.className = "small err"; msg.textContent = e.message;
+    roleText();
   }
 });
 

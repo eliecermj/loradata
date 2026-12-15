@@ -54,6 +54,10 @@ class ChannelBody(BaseModel):
     psk: str | None = None                      # base64, solo con key="custom"
 
 
+class RoleBody(BaseModel):
+    role: str
+
+
 class FavoriteBody(BaseModel):
     favorite: bool
 
@@ -213,6 +217,15 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
     async def screen(body: ScreenBody):
         try:
             return await radio.set_screen(body.off)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.put("/api/node/role")
+    async def role(body: RoleBody):
+        if body.role not in radio.ROLES_EDITABLE:
+            raise HTTPException(422, "Rol no admitido")
+        try:
+            return await radio.set_role(body.role)
         except SendError as e:
             raise HTTPException(409, str(e)) from None
 
