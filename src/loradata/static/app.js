@@ -321,6 +321,7 @@ async function loadNodes() {
   enrichAll();
   renderNodes();
   if (S.tab === "mapa") renderMapSoon();
+  if (S.tab === "sistema" && S.local) renderLocal(S.local);
   renderConvs();
   if (S.conv) { renderRoomHead(); renderMsgs(false); }
 }
@@ -499,6 +500,7 @@ const ENV_LABELS = {
 };
 function renderLocal(L) {
   if (!L) return;
+  S.local = L;
   const t = L.telemetry || {}, dm = t.deviceMetrics || {}, ls = t.localStats || {}, rep = L.report || {}, ra = L.radio || {};
   const pw = rep.power || {}, air = rep.airtime || {}, mem = rep.memory || {}, wifi = rep.wifi || {}, rad = rep.radio || {};
   const bat = dm.batteryLevel ?? (pw.battery_percent != null ? pw.battery_percent : null);
@@ -517,16 +519,21 @@ function renderLocal(L) {
     else if (be.state === "charging") auton = be.hours != null ? `cargando · llena en ≈ ${hrs(be.hours)}` : "cargando";
     else auton = "con USB: sin consumir batería";
   }
-  // Directos: oídos sin saltos en las últimas 2 h (el mismo criterio que usa el firmware para «en línea»)
+  // Recuentos de LoraData: el firmware guarda como mucho 250 nodos y sus cifras se quedan en ese tope.
+  // «En línea» = oído en las últimas 2 h, el mismo criterio que usa el firmware.
   const since = Date.now() / 1000 - 7200;
-  const direct = [...S.nodes.values()].filter((n) => n.num !== myNum() && n.hops === 0 && n.last_heard >= since).length;
+  const all = [...S.nodes.values()];
+  const online = all.filter((n) => n.last_heard >= since);
+  const direct = online.filter((n) => n.num !== myNum() && n.hops === 0).length;
+  const fwNodes = ls.numTotalNodes;
   $("tel-tiles").innerHTML = [
     tile("Batería", usb ? "USB" : nf(bat, 0), usb ? "" : "%", [volt != null ? `${nf(volt, 2)} V` : null, auton || (charging ? "cargando" : usb ? "alimentado por USB" : null)].filter(Boolean).join(" · "), usb ? null : bat, null),
     tile("Utilización del canal", nf(chUtil), "%", "todo lo que se oye en el aire", chUtil, [25, 40]),
     tile("Transmisión propia", nf(airTx, 2), "%", "tiempo en el aire en la última hora", airTx != null ? airTx * 10 : null, [5, 8]),
     tile("Encendido", fmtUptime(up), "", rep.device?.reboot_counter != null ? `${rep.device.reboot_counter} reinicios` : null),
-    tile("Nodos en línea", ls.numOnlineNodes, "", [ls.numTotalNodes != null ? `de ${ls.numTotalNodes} conocidos` : null,
-      ls.numOnlineNodes != null ? `${direct} ${direct === 1 ? "directo" : "directos"} (0 saltos)` : null].filter(Boolean).join(" · ")),
+    tile("Nodos en línea", all.length ? nf(online.length, 0) : null, "", [`de ${nf(all.length, 0)} conocidos`,
+      `${direct} ${direct === 1 ? "directo" : "directos"} (0 saltos)`,
+      fwNodes != null ? `el nodo guarda ${fwNodes}${fwNodes >= 250 ? " (lleno)" : ""}` : null].filter(Boolean).join(" · ")),
     tile("Ruido de fondo", ls.noiseFloor, "dBm", null),
     tile("WiFi", wifi.rssi, "dBm", wifi.ip || null),
   ].join("") || '<p class="muted small">Aún no ha llegado telemetría del nodo.</p>';
@@ -586,6 +593,23 @@ async function rebootNode() {
   }
 }
 $("reboot").addEventListener("click", rebootNode);
+$("prune").addEventListener("click", async () => {
+  const msg = $("prune-msg");
+  const old = [...S.nodes.values()].filter((n) => n.num !== myNum() && !(n.last_heard >= Date.now() / 1000 - 86400)).length;
+  if (!confirm(`¿Olvidar los nodos que llevan más de 24 h sin oírse (hasta ${old})?\n\nSe conservan los favoritos y los que aparecen en algún mensaje. Solo se borran de LoraData: el nodo no se toca, y si un nodo se vuelve a oír aparecerá de nuevo.`)) return;
+  $("prune").disabled = true;
+  msg.className = "small muted"; msg.textContent = "Limpiando…";
+  try {
+    const r = await api("/api/nodes/prune", { method: "POST", body: JSON.stringify({ max_age_s: 86400 }) });
+    msg.className = "small ok-txt";
+    msg.textContent = `${nf(r.deleted, 0)} nodos olvidados. Quedan ${nf(r.nodes, 0)}.`;
+    await loadNodes();
+  } catch (e) {
+    msg.className = "small err"; msg.textContent = e.message;
+  } finally {
+    $("prune").disabled = false;
+  }
+});
 $("screen").addEventListener("click", async () => {
   const off = !$("screen").dataset.off, msg = $("reboot-msg");
   $("screen").disabled = true;

@@ -436,3 +436,24 @@ def test_scan_api_rejects_bad_port():
     radio, store, _ = make()
     with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
         assert c.post("/api/scan", json={"port": 0}).status_code == 422
+
+
+def test_prune_old_nodes_keeps_me_favorites_and_message_authors():
+    radio, store, _ = make()
+    now = int(time.time())
+    store.upsert_node(1001, long_name="viejo", last_heard=now - 3 * 86400)
+    store.upsert_node(1002, long_name="sin oír nunca")
+    store.upsert_node(1003, long_name="favorito", last_heard=now - 3 * 86400, favorite=1)
+    store.upsert_node(1004, long_name="escribió", last_heard=now - 3 * 86400)
+    store.upsert_node(1005, long_name="reciente", last_heard=now - 3600)
+    store.upsert_node(ME, last_heard=now - 3 * 86400)
+    radio.handle_packet(text_pkt(1004, BROADCAST, "hola", 77))
+    store.upsert_node(1004, last_heard=now - 3 * 86400)
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        assert c.post("/api/nodes/prune", json={"max_age_s": 60}).status_code == 422
+        r = c.post("/api/nodes/prune", json={"max_age_s": 86400}).json()
+    left = {n["num"] for n in store.nodes()}
+    assert {1001, 1002}.isdisjoint(left) and {1003, 1004, 1005, ME} <= left
+    assert r["deleted"] >= 2 and r["nodes"] == len(left)
+    store.upsert_node(1006, last_heard=now - 3 * 86400)
+    assert store.prune_nodes(now - 86400) == 2          # sin lista de excepciones: el 1006 y este nodo

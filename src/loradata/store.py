@@ -126,6 +126,19 @@ class Store:
     def nodes(self) -> list[dict[str, Any]]:
         return self._q("SELECT * FROM nodes ORDER BY last_heard IS NULL, last_heard DESC")
 
+    def prune_nodes(self, before: int, keep: set[int] = frozenset()) -> int:
+        """Borra los nodos no oídos desde `before` (epoch s). Se conservan los de `keep`, los favoritos y los que
+        aparecen en algún mensaje (para que el chat siga mostrando sus nombres). Devuelve cuántos ha borrado."""
+        keep = sorted(keep)
+        not_kept = f"AND num NOT IN ({','.join('?' * len(keep))})" if keep else ""   # NOT IN () vacío no vale en SQL
+        with self._lock:
+            cur = self._db.execute(
+                f"""DELETE FROM nodes WHERE (last_heard IS NULL OR last_heard < ?) {not_kept}
+                    AND COALESCE(favorite, 0) = 0
+                    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.from_num = nodes.num OR m.to_num = nodes.num)""",
+                (before, *keep))
+            return cur.rowcount
+
     # ---- mensajes ------------------------------------------------------------------
     def add_message(self, **m: Any) -> dict[str, Any] | None:
         """Guarda un mensaje. Devuelve la fila, o None si ya existía (el mismo paquete llega repetido)."""

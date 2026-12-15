@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import socket
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -41,6 +42,10 @@ class SettingsBody(BaseModel):
 
 class ScanBody(BaseModel):
     port: int = Field(4403, ge=1, le=65535)
+
+
+class PruneBody(BaseModel):
+    max_age_s: int = Field(86400, ge=3600)
 
 
 class ScreenBody(BaseModel):
@@ -94,6 +99,15 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
     @app.get("/api/nodes")
     async def nodes():
         return store.nodes()
+
+    @app.post("/api/nodes/prune")
+    async def prune_nodes(body: PruneBody):
+        """Olvida los nodos que llevan más de `max_age_s` sin oírse (salvo este nodo, favoritos y los de los mensajes)."""
+        keep = {radio.my_num} if radio.my_num is not None else set()
+        deleted = store.prune_nodes(int(time.time()) - body.max_age_s, keep)
+        log.info("Limpieza de nodos sin oír en %d h: %d borrados", body.max_age_s // 3600, deleted)
+        radio.nodes_changed()
+        return {"deleted": deleted, **store.counts()}
 
     @app.get("/api/conversations")
     async def conversations():

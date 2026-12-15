@@ -640,6 +640,11 @@ class Radio:
             return {"lat": n.home_lat, "lon": n.home_lon, "source": "config"}
         return None
 
+    def nodes_changed(self) -> None:
+        """Avisa a las webs abiertas de que la lista de nodos ha cambiado fuera de la radio (p. ej. una limpieza)."""
+        self._emit("nodes", None)
+        self._emit("status", self.status())
+
     def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._listeners.add(q)
