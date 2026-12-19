@@ -714,7 +714,7 @@ class Radio:
         node = self.iface.localNode
         names = {c.settings.name.lower() for c in node.channels if int(c.role) and c.settings.name}
         if name.lower() in names:
-            raise SendError(f"Ya hay un canal llamado «{name}»")
+            raise SendError(f"Ya hay un canal llamado «{name}»: para ponerle otra clave usa «Cambiar clave» en su fila")
         free = [c for c in node.channels if int(c.role) == 0 and int(c.index) > 0]
         if not free:
             raise SendError("El nodo ya tiene los 8 canales ocupados: quita uno antes")
@@ -730,6 +730,22 @@ class Radio:
         await self._write_channel(node, idx, before)
         log.warning("Canal añadido en el nodo: %s «%s» (%s)", idx, name, psk_kind(psk))
         return {"index": idx}
+
+    async def set_channel_key(self, idx: int, psk: bytes) -> None:
+        """Cambia la clave de un canal secundario sin tocar su nombre ni su hueco (sus mensajes siguen ahí)."""
+        await self._ensure_fresh()
+        node = self.iface.localNode
+        ch = node.getChannelByChannelIndex(idx)
+        if ch is None or int(ch.role) == 0:
+            raise SendError("Ese canal no existe")
+        if ROLES.get(int(ch.role)) == "primary":
+            raise SendError("La clave del canal principal no se cambia desde aquí")
+        if bytes(ch.settings.psk) == psk:
+            return
+        before = ch.SerializeToString()
+        ch.settings.psk = psk
+        await self._write_channel(node, idx, before)
+        log.warning("Clave cambiada en el canal %s «%s» (%s)", idx, ch.settings.name, psk_kind(psk))
 
     async def remove_channel(self, idx: int) -> None:
         """Quita un canal secundario. Se desactiva en su sitio, sin mover los demás: así los mensajes guardados

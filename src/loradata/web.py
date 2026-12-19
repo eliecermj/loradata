@@ -54,6 +54,39 @@ class ChannelBody(BaseModel):
     psk: str | None = None                      # base64, solo con key="custom"
 
 
+class KeyBody(BaseModel):
+    key: Literal["random", "default", "none", "custom"] = "custom"
+    psk: str | None = None
+
+
+def parse_psk(text: str) -> bytes | None:
+    """Clave en base64 tal como la copian las apps: admite espacios y saltos de línea, la variante para URL
+    (- y _) y que falte el relleno «=». Devuelve None si no es una clave válida (1, 16 o 32 bytes)."""
+    t = re.sub(r"\s+", "", text or "").replace("-", "+").replace("_", "/").rstrip("=")
+    if not t or not re.fullmatch(r"[A-Za-z0-9+/]+", t):
+        return None
+    try:
+        psk = base64.b64decode(t + "=" * (-len(t) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return psk if len(psk) in (1, 16, 32) else None
+
+
+def _channel_key(key: str, text: str | None) -> bytes:
+    if key == "random":
+        return os.urandom(32)
+    if key == "default":
+        return b"\x01"
+    if key == "none":
+        return b""
+    psk = parse_psk(text or "")
+    if psk is None:
+        log.warning("Clave de canal no válida (%d caracteres)", len(text or ""))
+        raise HTTPException(422, "La clave debe ser base64 de 16 o 32 bytes (AES-128 o AES-256), "
+                                 "como la que da «Copiar clave» en otro nodo")
+    return psk
+
+
 class RoleBody(BaseModel):
     role: str
 
@@ -130,24 +163,23 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
         name = body.name.strip()
         if not name or len(name.encode()) > 11:
             raise HTTPException(422, "El nombre admite como mucho 11 bytes (cada letra con tilde o ñ ocupa 2)")
-        if body.key == "random":
-            psk = os.urandom(32)
-        elif body.key == "default":
-            psk = b"\x01"
-        elif body.key == "none":
-            psk = b""
-        else:
-            try:
-                psk = base64.b64decode((body.psk or "").strip(), validate=True)
-            except (binascii.Error, ValueError):
-                psk = None
-            if psk is None or len(psk) not in (1, 16, 32):
-                raise HTTPException(422, "La clave debe ser base64 de 16 o 32 bytes (AES-128 o AES-256)")
+        psk = _channel_key(body.key, body.psk)
         try:
             r = await radio.add_channel(name, psk)
         except SendError as e:
             raise HTTPException(409, str(e)) from None
         return {**r, "channels": radio.channel_slots()}
+
+    @app.put("/api/channels/{index}/key")
+    async def set_channel_key(index: int, body: KeyBody):
+        if not 1 <= index <= 7:
+            raise HTTPException(422, "La clave del canal principal (0) no se cambia desde aquí")
+        psk = _channel_key(body.key, body.psk)
+        try:
+            await radio.set_channel_key(index, psk)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+        return {"channels": radio.channel_slots()}
 
     @app.delete("/api/channels/{index}")
     async def remove_channel(index: int):

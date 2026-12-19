@@ -578,3 +578,35 @@ def test_tune_socket_activa_keepalive():
     finally:
         srv.close()
 
+
+
+def test_parse_psk_admite_formatos_de_las_apps():
+    import base64
+    from loradata.web import parse_psk
+    key = bytes(range(32))
+    std = base64.b64encode(key).decode()
+    assert parse_psk(std) == key
+    assert parse_psk(" " + std[:20] + "\n" + std[20:] + " ") == key          # con espacios y saltos
+    assert parse_psk(base64.urlsafe_b64encode(key).decode().rstrip("=")) == key   # variante URL sin relleno
+    assert parse_psk("AQ==") == b"\x01" and parse_psk("AQ") == b"\x01"
+    assert parse_psk("no es base64!") is None
+    assert parse_psk(base64.b64encode(b"x" * 20).decode()) is None            # 20 bytes: longitud no válida
+    assert parse_psk("") is None
+
+
+def test_change_channel_key_keeps_name_and_slot():
+    radio, store, fake = make()
+    fake.localNode = node = FakeNode()
+    radio.last_rx = time.time()
+    new = bytes(range(100, 132))
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        url_key = base64.urlsafe_b64encode(new).decode().rstrip("=")      # como la dan algunas apps
+        r = c.put("/api/channels/1/key", json={"psk": url_key})
+        assert r.status_code == 200
+        assert bytes(node.channels[1].settings.psk) == new and node.channels[1].settings.name == "Iberia"
+        assert node.written[-1][0] == 1
+        assert next(s for s in r.json()["channels"] if s["index"] == 1)["psk"] == base64.b64encode(new).decode()
+        assert c.put("/api/channels/1/key", json={"psk": "mal"}).status_code == 422
+        assert c.put("/api/channels/0/key", json={"psk": url_key}).status_code == 422     # principal
+        assert c.put("/api/channels/2/key", json={"psk": url_key}).status_code == 409     # hueco vacío
+        assert "Cambiar clave" in c.post("/api/channels", json={"name": "Iberia"}).json()["detail"]

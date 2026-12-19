@@ -756,7 +756,8 @@ function renderChannels(rows) {
     <td>${c.role === "primary" ? "Principal" : "Secundario"}</td>
     <td>${esc(CRYPTO[c.crypto] || c.crypto)}</td>
     <td>${c.psk ? `<button type="button" data-copy="${esc(c.psk)}" title="Copiar la clave para ponerla en otro nodo">Copiar clave</button>` : "—"}</td>
-    <td>${c.role === "primary" ? "" : `<button type="button" class="danger" data-del="${c.index}" data-name="${esc(c.name)}">Quitar</button>`}</td>
+    <td>${c.role === "primary" ? "" : `<button type="button" data-key="${c.index}" data-name="${esc(c.name)}" title="Poner la clave que tiene este canal en otro nodo">Cambiar clave</button>
+      <button type="button" class="danger" data-del="${c.index}" data-name="${esc(c.name)}">Quitar</button>`}</td>
   </tr>`).join("");
   const free = rows.length - used.length;
   $("ch-msg").className = "muted small";
@@ -797,6 +798,21 @@ $("ch-rows").addEventListener("click", async (ev) => {
     try { await navigator.clipboard.writeText(copy.dataset.copy); copy.textContent = "Copiada"; }
     catch { prompt("Copia la clave:", copy.dataset.copy); }
     setTimeout(() => { copy.textContent = "Copiar clave"; }, 2000);
+    return;
+  }
+  const key = ev.target.closest("button[data-key]");
+  if (key) {
+    const psk = prompt(`Nueva clave para «${key.dataset.name}» (base64, la que da «Copiar clave» en el otro nodo).\n\nLos mensajes ya guardados de este canal se conservan.`);
+    if (psk === null || !psk.trim()) return;
+    key.disabled = true;
+    $("ch-msg").className = "small muted"; $("ch-msg").textContent = "Guardando en el nodo…";
+    try {
+      renderChannels((await api(`/api/channels/${key.dataset.key}/key`, { method: "PUT", body: JSON.stringify({ key: "custom", psk }) })).channels);
+      $("ch-msg").className = "small ok-txt"; $("ch-msg").textContent = `Clave del canal «${key.dataset.name}» cambiada.`;
+    } catch (e) {
+      $("ch-msg").className = "small err"; $("ch-msg").textContent = e.message;
+      key.disabled = false;
+    }
     return;
   }
   const del = ev.target.closest("button[data-del]");
