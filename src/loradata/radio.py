@@ -15,6 +15,7 @@ import base64
 import contextlib
 import json
 import logging
+import socket
 import time
 from collections.abc import Callable
 from typing import Any
@@ -164,10 +165,43 @@ def battery_estimate(rows: list[dict], now: float) -> dict[str, Any] | None:
     return out
 
 
+KEEPALIVE_IDLE_S = 20      # sin tráfico este tiempo, el sistema empieza a sondear al nodo
+KEEPALIVE_INTVL_S = 10     # entre sondeos
+KEEPALIVE_CNT = 3          # sondeos sin respuesta para dar la conexión por muerta (≈ 50 s en total)
+
+
+def tune_socket(sock: socket.socket) -> None:
+    """Si el nodo se apaga o pierde el WiFi no cierra la conexión: sin esto el socket se queda «conectado»
+    para siempre (o hasta idle_reconnect_s). Con TCP keepalive el sistema detecta en ≈ 50 s que el nodo no
+    responde, recv() falla y la librería avisa de la conexión perdida."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if hasattr(socket, "SIO_KEEPALIVE_VALS"):                       # Windows
+        sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, KEEPALIVE_IDLE_S * 1000, KEEPALIVE_INTVL_S * 1000))
+        return
+    for opt, val in (("TCP_KEEPIDLE", KEEPALIVE_IDLE_S), ("TCP_KEEPALIVE", KEEPALIVE_IDLE_S),  # Linux / macOS
+                     ("TCP_KEEPINTVL", KEEPALIVE_INTVL_S), ("TCP_KEEPCNT", KEEPALIVE_CNT)):
+        if hasattr(socket, opt):
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+    if hasattr(socket, "TCP_USER_TIMEOUT"):                         # Linux: también si hay datos sin confirmar
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT,
+                            (KEEPALIVE_IDLE_S + KEEPALIVE_INTVL_S * KEEPALIVE_CNT) * 1000)
+
+
 def _default_factory(cfg: AppConfig) -> Callable[[], Any]:
+    from meshtastic.tcp_interface import TCPInterface
+
+    class KeepaliveTCPInterface(TCPInterface):
+        def myConnect(self) -> None:           # también en las reconexiones internas de la librería
+            super().myConnect()
+            if self.socket is not None:
+                with contextlib.suppress(OSError):
+                    tune_socket(self.socket)
+
     def make():
-        from meshtastic.tcp_interface import TCPInterface
-        return TCPInterface(cfg.node.host, portNumber=cfg.node.port, timeout=int(cfg.node.connect_timeout_s))
+        return KeepaliveTCPInterface(cfg.node.host, portNumber=cfg.node.port,
+                                     timeout=int(cfg.node.connect_timeout_s))
     return make
 
 

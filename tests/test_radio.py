@@ -564,3 +564,17 @@ async def test_set_role_writes_device_config():
     with pytest.raises(SendError):
         await radio.set_role("ROUTER_LATE")
     assert node.localConfig.device.role == config_pb2.Config.DeviceConfig.Role.CLIENT_BASE
+
+
+def test_tune_socket_activa_keepalive():
+    import socket
+    from loradata.radio import tune_socket
+    srv = socket.create_server(("127.0.0.1", 0))
+    try:
+        c = socket.create_connection(srv.getsockname())
+        tune_socket(c)
+        assert c.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+        c.close()
+    finally:
+        srv.close()
+
