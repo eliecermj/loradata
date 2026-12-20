@@ -124,6 +124,9 @@ def _fetch_report(host: str, timeout: float = 5) -> dict | None:
     return data.get("data") if isinstance(data, dict) else None
 
 
+TRACE_TIMEOUT_S = 120      # sin respuesta en este tiempo, el traceroute se da por perdido
+TRACE_MIN_GAP_S = 30       # el firmware limita los traceroute: uno cada 30 s como mucho
+UNK_SNR = -128             # SNR desconocido en un RouteDiscovery (viene en cuartos de dB)
 REPORT_INTERVAL_S = 300     # informe web del nodo: cada 5 min (los nodos sin PSRAM van justos de memoria)
 BATTERY_SAMPLE_S = 300       # una muestra de batería cada 5 min como mucho
 BATTERY_WINDOW_S = 6 * 3600  # ritmo de descarga: últimas 6 h del tramo actual
@@ -235,6 +238,8 @@ class Radio:
         self._task: asyncio.Task | None = None
         self._listeners: set[asyncio.Queue] = set()
         self._early_routing: dict[int, tuple[float, dict]] = {}  # confirmaciones que llegan antes de guardar el envío
+        self.traces: dict[int, dict[str, Any]] = {}  # traceroutes por id de paquete (los últimos)
+        self._last_trace_at = 0.0
         self._load_settings()
         # lo último conocido del nodo, para que la web lo muestre aunque no haya conexión
         with contextlib.suppress(Exception):
@@ -437,8 +442,13 @@ class Radio:
 
         if port == "TEXT_MESSAGE_APP" and d.get("text") is not None:
             self._on_text(p, frm, to, d, hops)
+        elif port == "TRACEROUTE_APP" and d.get("requestId") is not None:
+            self._on_trace(p, frm, to, d)
         elif port == "ROUTING_APP" and d.get("requestId") is not None:
-            self._on_routing(p, frm, d)
+            if int(d["requestId"]) in self.traces:
+                self._on_trace_routing(int(d["requestId"]), frm, d)
+            else:
+                self._on_routing(p, frm, d)
 
     def _on_text(self, p: dict, frm: int, to: int, d: dict, hops: int | None) -> None:
         ch = int(p.get("channel") or 0)
@@ -522,6 +532,78 @@ class Radio:
             self._apply_routing(row, int(ep.get("from", 0)), ep.get("decoded") or {})
             row = self.store.outgoing(int(pkt.id), self.my_num) or row
         return row
+
+    # ---- traceroute -----------------------------------------------------------------
+    async def traceroute(self, num: int) -> dict[str, Any]:
+        """Pide la ruta hasta un nodo. Vuelve enseguida; el resultado llega después como evento «trace»."""
+        if num in (BROADCAST, self.my_num):
+            raise SendError("Destino no válido")
+        wait = TRACE_MIN_GAP_S - (time.time() - self._last_trace_at)
+        if wait > 0:
+            raise SendError(f"El nodo solo admite un traceroute cada {TRACE_MIN_GAP_S} s: espera {wait:.0f} s")
+        await self._ensure_fresh()
+        from meshtastic.protobuf import mesh_pb2, portnums_pb2
+        try:
+            pkt = await asyncio.to_thread(
+                self.iface.sendData, mesh_pb2.RouteDiscovery(), destinationId=num,
+                portNum=portnums_pb2.PortNum.TRACEROUTE_APP, wantResponse=True,
+                hopLimit=self.cfg.messages.hop_limit)
+        except Exception as e:
+            raise SendError(f"El nodo no ha aceptado el traceroute: {e}") from e
+        self._last_trace_at = now = time.time()
+        tr = {"id": int(pkt.id), "num": num, "started": now, "status": "pending"}
+        self.traces[tr["id"]] = tr
+        for k in sorted(self.traces)[:-50]:           # solo se guardan los últimos
+            if self.traces[k]["status"] != "pending":
+                del self.traces[k]
+        if self._loop:
+            self._loop.call_later(TRACE_TIMEOUT_S, self._trace_timeout, tr["id"])
+        log.info("Traceroute a %s (paquete %s)", node_id(num), tr["id"])
+        self._emit("trace", tr)
+        return tr
+
+    def last_trace(self, num: int) -> dict[str, Any] | None:
+        return max((t for t in self.traces.values() if t["num"] == num), key=lambda t: t["started"], default=None)
+
+    def _hop(self, num: int, snr: int | None) -> dict[str, Any]:
+        n = self.store.node(num) if num != BROADCAST else None
+        return {"num": num, "id": None if num == BROADCAST else node_id(num),
+                "name": (n or {}).get("long_name") or (n or {}).get("short_name"),
+                "snr": None if snr is None or snr == UNK_SNR else snr / 4}
+
+    def _path(self, start: int, route: list, end: int, snrs: list) -> list[dict[str, Any]]:
+        """[origen, saltos…, destino]; el SNR de cada uno es con el que oyó al anterior."""
+        snrs = snrs if len(snrs) == len(route) + 1 else [None] * (len(route) + 1)
+        return [self._hop(start, None)] + [self._hop(int(r), s) for r, s in zip([*route, end], snrs)]
+
+    def _on_trace(self, p: dict, frm: int, to: int, d: dict) -> None:
+        tr = self.traces.get(int(d["requestId"]))
+        if tr is None or to != self.my_num or frm != tr["num"]:
+            return
+        rd = d.get("traceroute") or {}
+        towards = self._path(self.my_num, rd.get("route") or [], frm, rd.get("snrTowards") or [])
+        back = None
+        if p.get("hopStart") is not None and rd.get("snrBack"):
+            back = self._path(frm, rd.get("routeBack") or [], self.my_num, rd.get("snrBack") or [])
+        tr.update(status="done", towards=towards, back=back, elapsed=round(time.time() - tr["started"], 1),
+                  rx_snr=p.get("rxSnr"), rx_rssi=p.get("rxRssi"), via_mqtt=bool(p.get("viaMqtt")))
+        log.info("Traceroute a %s: %d saltos de ida%s", node_id(frm), len(towards) - 2,
+                 f", {len(back) - 2} de vuelta" if back else "")
+        self._emit("trace", tr)
+
+    def _on_trace_routing(self, req: int, frm: int, d: dict) -> None:
+        tr = self.traces[req]
+        reason = (d.get("routing") or {}).get("errorReason", "NONE")
+        if reason != "NONE" and tr["status"] == "pending":
+            tr.update(status="failed", error=reason, elapsed=round(time.time() - tr["started"], 1))
+            log.info("Traceroute a %s fallido: %s", node_id(tr["num"]), reason)
+            self._emit("trace", tr)
+
+    def _trace_timeout(self, req: int) -> None:
+        tr = self.traces.get(req)
+        if tr and tr["status"] == "pending":
+            tr.update(status="timeout", elapsed=TRACE_TIMEOUT_S)
+            self._emit("trace", tr)
 
     # ---- estado y eventos para la web ---------------------------------------------
     def status(self) -> dict[str, Any]:

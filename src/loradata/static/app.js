@@ -308,7 +308,7 @@ function renderNodes() {
     <td class="num">${n.hops ?? "—"}</td>
     <td class="num" title="${esc(distTitle(n))}">${hasPos(n) ? `<button class="dist-btn" data-map="${n.num}" title="Ver en el mapa">${n.num === myNum() ? "en el mapa" : esc(fmtDist(n))}</button>` : "—"}</td>
     <td class="num bat">${n.battery != null ? (n.battery > 100 ? "USB" : n.battery + " %") : "—"}</td>
-    <td>${n.num === myNum() ? "" : `<button data-dm="${n.num}">Mensaje</button>`}</td></tr>`).join("");
+    <td>${n.num === myNum() ? "" : `<button data-dm="${n.num}">Mensaje</button> <button data-trace="${n.num}" title="Ver la ruta hasta este nodo y sus datos">Traceroute</button>`}</td></tr>`).join("");
   $("n-shown").textContent = `${rows.length} de ${all.length} nodos`;
   const favs = all.filter((n) => n.favorite).length, role = S.status?.role;
   $("n-fav-txt").textContent = `★ ${favs} favorito${favs === 1 ? "" : "s"}, guardados en el nodo: no los borra nunca de su memoria` +
@@ -398,7 +398,7 @@ function popupHtml(n) {
   ].filter(([, v]) => v != null && v !== "");
   return `<div class="pop-t">${esc(n.long_name || n.id)}</div><div class="pop-id">${esc(n.id || hex(n.num))}${n.short_name ? " · " + esc(n.short_name) : ""}</div>
     <dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-    ${n.num === myNum() ? '<span class="pop-id">este nodo</span>' : `<button data-dm="${n.num}">Mensaje</button>`}`;
+    ${n.num === myNum() ? '<span class="pop-id">este nodo</span>' : `<button data-dm="${n.num}">Mensaje</button> <button data-trace="${n.num}">Traceroute</button>`}`;
 }
 function renderMap() {
   if (!M.map) return;
@@ -853,6 +853,75 @@ $("ch-rows").addEventListener("click", async (ev) => {
   }
 });
 
+// ---- ficha del nodo y traceroute ------------------------------------------------------
+const TRACE_ERR = { NO_RESPONSE: "el nodo no ha respondido", MAX_RETRANSMIT: "no se ha podido entregar",
+  NO_ROUTE: "no hay ruta", TIMEOUT: "tiempo agotado", RATE_LIMIT_EXCEEDED: "demasiados traceroute seguidos (espera un poco)",
+  NO_CHANNEL: "el destino no tiene el canal", PKI_FAILED: "fallo de cifrado", PKI_UNKNOWN_PUBKEY: "el destino no conoce tu clave" };
+function dur(s) {
+  if (s == null) return null;
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+}
+function nodeFacts(n) {
+  return [
+    ["Id", `${n.id || hex(n.num)}${n.short_name ? " · " + n.short_name : ""}`], ["Hardware", n.hw_model], ["Rol", n.role],
+    ["Oído", n.last_heard ? `${ago(n.last_heard)} (${new Date(n.last_heard * 1000).toLocaleString("es-ES")})` : null],
+    ["Saltos", n.hops], ["SNR directo", n.snr != null && n.hops === 0 ? `${n.snr} dB` : null],
+    ["RSSI directo", n.rssi != null && n.hops === 0 ? `${n.rssi} dBm` : null],
+    ["Distancia", hasPos(n) && n.num !== myNum() ? fmtDist(n) : null], ["Altitud", n.alt != null ? `${n.alt} m` : null],
+    ["Batería", n.battery != null ? (n.battery > 100 ? "USB" : `${n.battery} %`) : null],
+    ["Tensión", n.voltage != null ? `${nf(n.voltage, 2)} V` : null],
+    ["Canal ocupado", n.ch_util != null ? `${nf(n.ch_util)} %` : null], ["Emisión propia", n.air_util != null ? `${nf(n.air_util)} %` : null],
+    ["Encendido", dur(n.uptime)], ["Cifrado directo", n.has_key ? "clave pública conocida (PKI)" : null],
+  ].filter(([, v]) => v != null && v !== "");
+}
+function pathHtml(hops) {
+  return `<ol class="tr-path">${hops.map((h, i) => `<li>
+    <span class="tr-n">${h.num === myNum() ? "Este nodo" : esc(h.name || (h.id ?? "nodo sin identificar"))}</span>
+    ${h.id && h.num !== myNum() && h.name ? `<span class="pop-id">${esc(h.id)}</span>` : ""}
+    ${i ? `<span class="tr-snr ${h.snr == null ? "" : h.snr >= 0 ? "ok-txt" : h.snr < -10 ? "err" : ""}">${h.snr == null ? "SNR ?" : `${nf(h.snr, 2)} dB`}</span>` : ""}</li>`).join("")}</ol>`;
+}
+function renderTrace(t) {
+  const box = $("tr-result");
+  if (!t) { box.innerHTML = '<p class="muted small">Aún no se ha hecho ningún traceroute a este nodo desde que arrancó LoraData.</p>'; return; }
+  const when = new Date(t.started * 1000).toLocaleTimeString("es-ES");
+  if (t.status === "pending") {
+    box.innerHTML = `<p class="small muted">Traceroute enviado a las ${when}. Esperando respuesta… puede tardar hasta un par de minutos si hay muchos saltos.</p>`;
+  } else if (t.status === "done") {
+    box.innerHTML = `<p class="small ok-txt">Respuesta en ${nf(t.elapsed, 1)} s (enviado a las ${when})${t.via_mqtt ? " · la respuesta llegó por MQTT" : ""}.
+        Ida: ${t.towards.length - 2} salto${t.towards.length === 3 ? "" : "s"} intermedio${t.towards.length === 3 ? "" : "s"}.</p>
+      <h3>Ida</h3>${pathHtml(t.towards)}
+      ${t.back ? `<h3>Vuelta</h3>${pathHtml(t.back)}` : '<p class="small muted">El nodo no ha informado de la ruta de vuelta (firmware antiguo).</p>'}
+      <p class="small muted">El SNR de cada nodo es con el que oyó al anterior: por encima de 0 dB es buena señal; por debajo de −10 dB, al límite.</p>`;
+  } else {
+    box.innerHTML = `<p class="small err">Sin ruta (${t.status === "timeout" ? "sin respuesta en 2 min" : esc(TRACE_ERR[t.error] || t.error)}). Enviado a las ${when}.</p>`;
+  }
+}
+async function openTrace(num) {
+  const n = S.nodes.get(num);
+  if (!n) return;
+  S.traceNum = num;
+  $("tr-title").textContent = n.long_name || n.id || hex(num);
+  $("tr-facts").innerHTML = nodeFacts(n).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  $("tr-msg").textContent = "";
+  $("tr-go").disabled = !S.status?.connected;
+  renderTrace(null);
+  $("trace-dlg").showModal();
+  try { renderTrace(await api(`/api/nodes/${num}/traceroute`)); } catch { /* sin datos previos */ }
+}
+function onTrace(t) { if ($("trace-dlg").open && t.num === S.traceNum) renderTrace(t); }
+$("tr-go").addEventListener("click", async () => {
+  $("tr-go").disabled = true; $("tr-msg").className = "small muted"; $("tr-msg").textContent = "";
+  try {
+    renderTrace(await api(`/api/nodes/${S.traceNum}/traceroute`, { method: "POST" }));
+  } catch (e) {
+    $("tr-msg").className = "small err"; $("tr-msg").textContent = e.message;
+  }
+  setTimeout(() => { $("tr-go").disabled = !S.status?.connected; }, 30000);
+});
+$("tr-close").addEventListener("click", () => $("trace-dlg").close());
+$("trace-dlg").addEventListener("click", (e) => { if (e.target === $("trace-dlg")) $("trace-dlg").close(); });
+
 // ---- eventos en vivo -----------------------------------------------------------
 function connectEvents() {
   const es = new EventSource("/api/events");
@@ -875,6 +944,7 @@ function connectEvents() {
     }
   });
   es.addEventListener("nodes", () => loadNodes().catch(() => {}));
+  es.addEventListener("trace", (e) => onTrace(JSON.parse(e.data)));
   es.addEventListener("local", (e) => { if (S.tab === "sistema") renderLocal(JSON.parse(e.data)); });
   es.onerror = () => { $("pill").className = "pill err"; $("pill-txt").textContent = "Sin conexión con LoraData"; };
   let opened = false;
@@ -906,6 +976,8 @@ $("back").addEventListener("click", () => { $("tab-chat").classList.remove("open
 document.addEventListener("click", (e) => {
   const dm = e.target.closest("[data-dm]");
   if (dm) { M.map?.closePopup(); showTab("chat"); openConv(`dm:${dm.dataset.dm}`); return; }
+  const tr = e.target.closest("[data-trace]");
+  if (tr) { M.map?.closePopup(); openTrace(+tr.dataset.trace); return; }
   const mp = e.target.closest("[data-map]");
   if (mp) { focusNode(+mp.dataset.map).catch(() => {}); return; }
   const rp = e.target.closest("[data-reply]");

@@ -182,3 +182,17 @@ table.nodes { width: 100%; border-collapse: collapse; font-size: 14px; }
 .beiel { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 30px; height: 30px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink-2); }
 .beiel:hover { color: var(--ink); background: var(--surface-2); }
 .beiel svg { width: 14px; height: 14px; }
+
+/* ficha del nodo y traceroute */
+dialog#trace-dlg { width: min(560px, calc(100vw - 24px)); max-height: calc(100vh - 40px); overflow: auto; background: linear-gradient(180deg, var(--surface-2), var(--surface));
+  color: var(--ink); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+dialog#trace-dlg::backdrop { background: rgba(0,0,0,.6); }
+.dlg-h { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.dlg-h h2 { margin: 0; flex: 1; font-size: 15px; letter-spacing: .04em; text-transform: none; color: var(--ink); }
+.dlg-h button { background: none; border: 0; color: var(--muted); font-size: 18px; cursor: pointer; }
+#trace-dlg dl { font-size: 13px; }
+#trace-dlg h3 { margin: 12px 0 6px; font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--ink-2); font-weight: 600; }
+.tr-path { list-style: none; margin: 0; padding: 0 0 0 14px; border-left: 2px solid var(--line); }
+.tr-path li { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 4px 0; }
+.tr-path li::before { content: ""; position: absolute; left: -20px; top: 11px; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+.tr-n { font-weight: 600; } .tr-snr { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ink-2); }

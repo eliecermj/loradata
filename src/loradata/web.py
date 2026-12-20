@@ -266,6 +266,19 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
         except SendError as e:
             raise HTTPException(409, str(e)) from None
 
+    @app.post("/api/nodes/{num}/traceroute")
+    async def traceroute(num: int):
+        if store.node(num) is None:
+            raise HTTPException(404, "Nodo desconocido")
+        try:
+            return await radio.traceroute(num)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.get("/api/nodes/{num}/traceroute")
+    async def last_traceroute(num: int):
+        return radio.last_trace(num)
+
     @app.put("/api/node/owner")
     async def owner(body: OwnerBody):
         long_name, short_name = body.long_name.strip(), body.short_name.strip()

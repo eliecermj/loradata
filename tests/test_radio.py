@@ -627,3 +627,45 @@ def test_change_owner_name():
         assert c.put("/api/node/owner", json={"long_name": "X", "short_name": "ZTRBX"}).status_code == 422
         assert c.put("/api/node/owner", json={"long_name": " ", "short_name": "Z"}).status_code == 422
         assert c.put("/api/node/owner", json={"long_name": "X", "short_name": "ññð"}).status_code == 422  # 6 bytes
+
+
+def test_traceroute_request_and_response():
+    radio, store, fake = make()
+    sent = []
+    fake.sendData = lambda data, **kw: sent.append(kw) or NS(id=777)
+    radio.last_rx = time.time()
+    events = radio.subscribe()
+    RELAY = 0x11112222
+    store.upsert_node(RELAY, long_name="Repetidor")
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        r = c.post(f"/api/nodes/{PEER}/traceroute").json()
+        assert r["status"] == "pending" and r["id"] == 777 and sent[0]["destinationId"] == PEER
+        assert sent[0]["wantResponse"] is True
+        assert c.post(f"/api/nodes/{PEER}/traceroute").status_code == 409        # límite de 30 s
+        assert c.post(f"/api/nodes/{ME}/traceroute").status_code == 409
+        assert c.post("/api/nodes/42/traceroute").status_code == 404
+        radio.handle_packet({"from": PEER, "to": ME, "id": 9, "hopStart": 3, "hopLimit": 2, "rxSnr": 5.5,
+                             "decoded": {"portnum": "TRACEROUTE_APP", "requestId": 777, "traceroute": {
+                                 "route": [RELAY], "snrTowards": [24, -40],
+                                 "routeBack": [RELAY], "snrBack": [-128, 12]}}})
+        t = c.get(f"/api/nodes/{PEER}/traceroute").json()
+    assert t["status"] == "done"
+    assert [h["num"] for h in t["towards"]] == [ME, RELAY, PEER]
+    assert [h["snr"] for h in t["towards"]] == [None, 6.0, -10.0]
+    assert t["towards"][1]["name"] == "Repetidor"
+    assert [h["num"] for h in t["back"]] == [PEER, RELAY, ME] and t["back"][1]["snr"] is None
+    kinds = []
+    while not events.empty():
+        kinds.append(events.get_nowait()[0])
+    assert kinds.count("trace") >= 2
+
+
+def test_traceroute_failure_from_routing():
+    radio, store, fake = make()
+    fake.sendData = lambda data, **kw: NS(id=888)
+    radio.last_rx = time.time()
+    asyncio.run(radio.traceroute(PEER))
+    radio.handle_packet({"from": ME, "to": ME, "decoded": {"portnum": "ROUTING_APP", "requestId": 888,
+                                                          "routing": {"errorReason": "NO_RESPONSE"}}})
+    t = radio.last_trace(PEER)
+    assert t["status"] == "failed" and t["error"] == "NO_RESPONSE"

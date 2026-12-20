@@ -122,6 +122,13 @@
   </form>
 </main>
 
+<dialog id="trace-dlg" aria-labelledby="tr-title">
+  <div class="dlg-h"><h2 id="tr-title"></h2><button type="button" id="tr-close" aria-label="Cerrar">✕</button></div>
+  <dl id="tr-facts"></dl>
+  <div class="actions"><button type="button" id="tr-go">Hacer traceroute</button><span class="small" id="tr-msg" role="status"></span></div>
+  <div id="tr-result"></div>
+</dialog>
+
 <!-- ============================== SISTEMA ============================== -->
 <main class="tab" id="tab-sistema" hidden>
   <div class="card">
