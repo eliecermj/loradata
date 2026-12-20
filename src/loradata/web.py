@@ -87,6 +87,11 @@ def _channel_key(key: str, text: str | None) -> bytes:
     return psk
 
 
+class OwnerBody(BaseModel):
+    long_name: str
+    short_name: str
+
+
 class RoleBody(BaseModel):
     role: str
 
@@ -258,6 +263,18 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
             raise HTTPException(422, "Rol no admitido")
         try:
             return await radio.set_role(body.role)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.put("/api/node/owner")
+    async def owner(body: OwnerBody):
+        long_name, short_name = body.long_name.strip(), body.short_name.strip()
+        if not long_name or len(long_name.encode()) > 39:
+            raise HTTPException(422, "El nombre largo admite de 1 a 39 bytes (cada letra con tilde o ñ ocupa 2)")
+        if not short_name or len(short_name.encode()) > 4:
+            raise HTTPException(422, "El nombre corto admite de 1 a 4 bytes (cada letra con tilde o ñ ocupa 2)")
+        try:
+            return await radio.set_owner(long_name, short_name)
         except SendError as e:
             raise HTTPException(409, str(e)) from None
 

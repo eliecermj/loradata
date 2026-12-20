@@ -145,6 +145,16 @@
     </div>
     <p class="muted small" id="screen-txt"></p>
   </section>
+  <form class="card settings" id="owner-form" autocomplete="off">
+    <h2>Nombre del nodo</h2>
+    <div class="fields">
+      <label>Nombre largo<input id="owner-long" required maxlength="39" spellcheck="false"></label>
+      <label>Nombre corto<input id="owner-short" required maxlength="4" spellcheck="false"></label>
+    </div>
+    <p class="muted small">Es el nombre con el que te ven los demás nodos. No hace falta reiniciar: los demás lo irán
+      viendo cambiado según oigan el próximo anuncio del nodo.</p>
+    <div class="actions"><button type="submit" id="owner-save">Cambiar nombre</button><span class="small" id="owner-msg" role="status"></span></div>
+  </form>
   <form class="card settings" id="role-form" autocomplete="off">
     <h2>Rol del nodo</h2>
     <div class="fields">

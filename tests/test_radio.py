@@ -610,3 +610,20 @@ def test_change_channel_key_keeps_name_and_slot():
         assert c.put("/api/channels/0/key", json={"psk": url_key}).status_code == 422     # principal
         assert c.put("/api/channels/2/key", json={"psk": url_key}).status_code == 409     # hueco vacío
         assert "Cambiar clave" in c.post("/api/channels", json={"name": "Iberia"}).json()["detail"]
+
+
+def test_change_owner_name():
+    radio, store, fake = make()
+    fake.localNode = node = FakeNode()
+    calls = []
+    node.setOwner = lambda long_name, short_name: calls.append((long_name, short_name))
+    radio.last_rx = time.time()
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        r = c.put("/api/node/owner", json={"long_name": " Zetra Base ", "short_name": "ZTRB"})
+        assert r.status_code == 200 and r.json()["long_name"] == "Zetra Base" and r.json()["short_name"] == "ZTRB"
+        assert calls == [("Zetra Base", "ZTRB")]
+        assert store.node(ME)["long_name"] == "Zetra Base"
+        assert fake.nodes["!a35c50e8"]["user"]["shortName"] == "ZTRB"
+        assert c.put("/api/node/owner", json={"long_name": "X", "short_name": "ZTRBX"}).status_code == 422
+        assert c.put("/api/node/owner", json={"long_name": " ", "short_name": "Z"}).status_code == 422
+        assert c.put("/api/node/owner", json={"long_name": "X", "short_name": "ññð"}).status_code == 422  # 6 bytes

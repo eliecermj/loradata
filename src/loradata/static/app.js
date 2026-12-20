@@ -453,6 +453,7 @@ async function focusNode(num) {
 
 // ---- estado --------------------------------------------------------------------
 function renderStatus() {
+  renderOwner();
   const s = S.status;
   if (!s) return;
   const pill = $("pill");
@@ -672,6 +673,29 @@ $("role-form").addEventListener("submit", async (ev) => {
     msg.className = "small err"; msg.textContent = e.message;
     roleText();
   }
+});
+
+// ---- nombre del nodo ----------------------------------------------------------------
+function renderOwner() {
+  const me = S.status?.me || {}, f = $("owner-form");
+  if (f.contains(document.activeElement) || f.dataset.dirty) return;   // no pisar lo que se está escribiendo
+  $("owner-long").value = me.long_name || ""; $("owner-short").value = me.short_name || "";
+  $("owner-save").disabled = !S.status?.connected;
+}
+$("owner-form").addEventListener("input", () => { $("owner-form").dataset.dirty = "1"; });
+$("owner-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const long_name = $("owner-long").value.trim(), short_name = $("owner-short").value.trim(), msg = $("owner-msg");
+  $("owner-save").disabled = true;
+  msg.className = "small muted"; msg.textContent = "Enviando al nodo…";
+  try {
+    await api("/api/node/owner", { method: "PUT", body: JSON.stringify({ long_name, short_name }) });
+    msg.className = "small ok-txt"; msg.textContent = `Nombre cambiado a «${long_name}» (${short_name}).`;
+    delete $("owner-form").dataset.dirty;
+  } catch (e) {
+    msg.className = "small err"; msg.textContent = e.message;
+  }
+  $("owner-save").disabled = false;
 });
 
 // ---- ajustes -----------------------------------------------------------------------

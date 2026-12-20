@@ -652,6 +652,28 @@ class Radio:
         self._emit("status", self.status())
         return self.local_info()
 
+    async def set_owner(self, long_name: str, short_name: str) -> dict[str, Any]:
+        """Cambia el nombre largo y el corto del nodo. No hace falta reiniciarlo: los anuncia en su próxima
+        NodeInfo y los demás lo verán con el nombre nuevo según la vayan oyendo."""
+        await self._ensure_fresh()
+        if self.my_num is None:
+            raise SendError("No se conoce el número del nodo")
+        node = self.iface.localNode
+        try:
+            await asyncio.wait_for(asyncio.to_thread(node.setOwner, long_name, short_name), 30)
+        except BaseException as e:                       # setOwner llama a sys.exit si algo no le gusta
+            if isinstance(e, (KeyboardInterrupt, asyncio.CancelledError)):
+                raise
+            raise SendError(f"El nodo no ha aceptado el cambio de nombre: {e}") from e
+        mine = next((i for i in (self.iface.nodes or {}).values() if i.get("num") == self.my_num), None)
+        if mine is not None:
+            mine.setdefault("user", {}).update(longName=long_name, shortName=short_name)
+        self.store.upsert_node(self.my_num, long_name=long_name, short_name=short_name)
+        log.warning("Nombre del nodo cambiado a «%s» (%s)", long_name, short_name)
+        self._emit("node", self.store.node(self.my_num))
+        self._emit("status", self.status())
+        return self.status()["me"]
+
     # ---- favoritos -------------------------------------------------------------------
     async def set_favorite(self, num: int, favorite: bool) -> dict[str, Any]:
         """Marca o desmarca un nodo como favorito en el propio nodo, que es donde tiene efecto: el firmware no lo
