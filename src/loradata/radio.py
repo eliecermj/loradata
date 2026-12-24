@@ -126,6 +126,7 @@ def _fetch_report(host: str, timeout: float = 5) -> dict | None:
 
 TRACE_TIMEOUT_S = 120      # sin respuesta en este tiempo, el traceroute se da por perdido
 TRACE_MIN_GAP_S = 30       # el firmware limita los traceroute: uno cada 30 s como mucho
+KEY_REQUEST_GAP_S = 60     # petición automática de la clave pública: como mucho una por nodo y minuto
 UNK_SNR = -128             # SNR desconocido en un RouteDiscovery (viene en cuartos de dB)
 REPORT_INTERVAL_S = 300     # informe web del nodo: cada 5 min (los nodos sin PSRAM van justos de memoria)
 BATTERY_SAMPLE_S = 300       # una muestra de batería cada 5 min como mucho
@@ -240,6 +241,7 @@ class Radio:
         self._early_routing: dict[int, tuple[float, dict]] = {}  # confirmaciones que llegan antes de guardar el envío
         self.traces: dict[int, dict[str, Any]] = {}  # traceroutes por id de paquete (los últimos)
         self._last_trace_at = 0.0
+        self._key_requests: dict[int, float] = {}  # última petición de información (clave pública) por nodo
         self._load_settings()
         # lo último conocido del nodo, para que la web lo muestre aunque no haya conexión
         with contextlib.suppress(Exception):
@@ -487,6 +489,50 @@ class Radio:
             status, err = "failed", reason
         row = self.store.set_status(msg["id"], status, err)
         self._emit("message", row)
+        if err == "PKI_SEND_FAIL_PUBLIC_KEY" and msg["to_num"] != BROADCAST:
+            self._on_missing_key(int(msg["to_num"]))
+
+    def _on_missing_key(self, num: int) -> None:
+        """El nodo no tiene la clave pública del destino (la borró al llenarse su memoria de 250 nodos): se anota
+        y se le pide su información, como hacen las apps; con la respuesta el nodo recupera la clave."""
+        self.store.upsert_node(num, has_key=0)
+        self._emit("node", self.store.node(num))
+        if time.time() - self._key_requests.get(num, 0) < KEY_REQUEST_GAP_S:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:                       # sin bucle (llamada síncrona): solo se anota
+            return
+        task = loop.create_task(self.request_user_info(num))
+        task.add_done_callback(lambda t: t.cancelled() or (t.exception() and log.warning(
+            "No se pudo pedir la clave a %s: %s", node_id(num), t.exception())))
+
+    async def request_user_info(self, num: int) -> dict[str, Any]:
+        """Envía nuestra ficha (NODEINFO) al nodo pidiendo respuesta: contesta con la suya, que trae su clave pública."""
+        if num in (BROADCAST, self.my_num):
+            raise SendError("Destino no válido")
+        self._key_requests[num] = time.time()
+        await self._ensure_fresh()
+        iface = self.iface
+        from google.protobuf import json_format
+        from meshtastic.protobuf import mesh_pb2, portnums_pb2
+
+        me = ((getattr(iface, "nodesByNum", None) or {}).get(self.my_num) or {}).get("user")
+        if not me:
+            raise SendError("Todavía no se conoce la ficha de este nodo")
+        try:
+            user = json_format.ParseDict(me, mesh_pb2.User(), ignore_unknown_fields=True)
+        except json_format.ParseError as e:
+            raise SendError(f"No se pudo preparar la ficha del nodo: {e}") from e
+        try:
+            await asyncio.to_thread(
+                iface.sendData, user.SerializeToString(), destinationId=num,
+                portNum=portnums_pb2.PortNum.NODEINFO_APP, wantResponse=True, channelIndex=0,
+                hopLimit=self.cfg.messages.hop_limit)
+        except Exception as e:
+            raise SendError(f"El nodo no ha aceptado la petición: {e}") from e
+        log.info("Pedida la información (clave pública) a %s", node_id(num))
+        return {"requested": True, "num": num}
 
     # ---- envío ---------------------------------------------------------------------
     async def send_text(self, conv: str, text: str, reply_id: int | None = None) -> dict:

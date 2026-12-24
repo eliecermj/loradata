@@ -11,6 +11,7 @@ const PAGE = 100;
 const ERR = {
   MAX_RETRANSMIT: "sin respuesta", NO_ROUTE: "sin ruta", NO_CHANNEL: "canal desconocido en destino",
   PKI_FAILED: "fallo de cifrado", PKI_UNKNOWN_PUBKEY: "el destino no conoce tu clave", TOO_LARGE: "demasiado largo",
+  PKI_SEND_FAIL_PUBLIC_KEY: "tu nodo no tiene su clave; se le ha pedido: reenvía en un momento",
   TIMEOUT: "tiempo agotado", NO_RESPONSE: "sin respuesta", DUTY_CYCLE_LIMIT: "límite de ocupación del canal",
   NOT_AUTHORIZED: "no autorizado", RATE_LIMIT_EXCEEDED: "demasiados mensajes seguidos",
 };
@@ -179,7 +180,10 @@ function statusHtml(m) {
   else if (s === "relayed") t = dm ? "✓ en camino" : "✓ repetido por la malla";
   else if (s === "delivered") t = "✓✓ recibido";
   else if (s === "failed") t = "✗ " + (ERR[m.error] || m.error || "error");
-  const title = { pending: "El nodo aún no ha confirmado el envío", relayed: dm ? "Otro nodo lo ha repetido; falta la confirmación del destinatario" : "Al menos otro nodo lo ha repetido", delivered: "El destinatario ha confirmado la recepción", failed: m.error || "" }[m.status] || "";
+  const failTitle = m.error === "PKI_SEND_FAIL_PUBLIC_KEY"
+    ? "Tu nodo guarda como mucho 250 nodos y había borrado este, con su clave pública: sin ella no puede cifrar el mensaje privado. LoraData le ha pedido su información; cuando conteste, reenvía el mensaje."
+    : m.error || "";
+  const title = { pending: "El nodo aún no ha confirmado el envío", relayed: dm ? "Otro nodo lo ha repetido; falta la confirmación del destinatario" : "Al menos otro nodo lo ha repetido", delivered: "El destinatario ha confirmado la recepción", failed: failTitle }[m.status] || "";
   return `<span class="st-${s}" title="${esc(title)}">${esc(t || "")}</span>`;
 }
 function msgHtml(m) {
@@ -203,7 +207,7 @@ function msgHtml(m) {
     ${out ? "" : `<div class="m-h"><button class="m-from" data-dm="${m.from_num}" title="Mensaje directo a ${esc(hex(m.from_num))}">${esc(nodeName(m.from_num))}</button><span class="muted">${esc(nodeName(m.from_num).includes(nodeName(m.from_num, true)) ? "" : nodeName(m.from_num, true))}</span></div>`}
     ${q ? `<div class="m-q">↪ ${esc(q.direction === "out" ? "Tú" : nodeName(q.from_num, true))}: ${esc(q.text)}</div>` : (m.reply_id ? '<div class="m-q">↪ respuesta a un mensaje anterior</div>' : "")}
     <div class="m-txt">${esc(m.text)}</div>
-    <div class="m-f">${meta.length ? `<span>${esc(meta.join(" · "))}</span>` : ""}<span>${fmtTime(m.ts)}</span>${statusHtml(m)}${m.packet_id && (!out || m.status !== "failed") ? `<button data-reply="${m.id}">Responder</button>` : ""}</div>
+    <div class="m-f">${meta.length ? `<span>${esc(meta.join(" · "))}</span>` : ""}<span>${fmtTime(m.ts)}</span>${statusHtml(m)}${m.packet_id && (!out || m.status !== "failed") ? `<button data-reply="${m.id}">Responder</button>` : ""}${out && m.status === "failed" ? `<button data-resend="${m.id}" title="Enviar otra vez el mismo texto">Reenviar</button>` : ""}</div>
   </div>`;
 }
 function renderMsgs(scrollEnd) {
@@ -278,6 +282,19 @@ async function send(ev) {
     $("send-err").textContent = e.message;
   } finally {
     updateCompose();
+  }
+}
+
+async function resend(id, btn) {
+  const m = S.msgs.find((x) => x.id === id);
+  if (!m) return;
+  btn.disabled = true;
+  $("send-err").textContent = "";
+  try {
+    onMessage(await api("/api/send", { method: "POST", body: JSON.stringify({ conv: m.conv, text: m.text, reply_id: m.reply_id ?? null }) }));
+  } catch (e) {
+    $("send-err").textContent = e.message;
+    btn.disabled = false;
   }
 }
 
@@ -872,7 +889,7 @@ function nodeFacts(n) {
     ["Batería", n.battery != null ? (n.battery > 100 ? "USB" : `${n.battery} %`) : null],
     ["Tensión", n.voltage != null ? `${nf(n.voltage, 2)} V` : null],
     ["Canal ocupado", n.ch_util != null ? `${nf(n.ch_util)} %` : null], ["Emisión propia", n.air_util != null ? `${nf(n.air_util)} %` : null],
-    ["Encendido", dur(n.uptime)], ["Cifrado directo", n.has_key ? "clave pública conocida (PKI)" : null],
+    ["Encendido", dur(n.uptime)], ["Cifrado directo", n.has_key ? "clave pública conocida (PKI)" : n.has_key === 0 ? "tu nodo no tiene su clave: pídesela" : null],
   ].filter(([, v]) => v != null && v !== "");
 }
 function pathHtml(hops) {
@@ -905,6 +922,7 @@ async function openTrace(num) {
   $("tr-facts").innerHTML = nodeFacts(n).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
   $("tr-msg").textContent = "";
   $("tr-go").disabled = !S.status?.connected;
+  $("tr-key").disabled = !S.status?.connected;
   renderTrace(null);
   $("trace-dlg").showModal();
   try { renderTrace(await api(`/api/nodes/${num}/traceroute`)); } catch { /* sin datos previos */ }
@@ -918,6 +936,17 @@ $("tr-go").addEventListener("click", async () => {
     $("tr-msg").className = "small err"; $("tr-msg").textContent = e.message;
   }
   setTimeout(() => { $("tr-go").disabled = !S.status?.connected; }, 30000);
+});
+$("tr-key").addEventListener("click", async () => {
+  $("tr-key").disabled = true; $("tr-msg").className = "small muted"; $("tr-msg").textContent = "";
+  try {
+    await api(`/api/nodes/${S.traceNum}/userinfo`, { method: "POST" });
+    $("tr-msg").className = "small ok-txt";
+    $("tr-msg").textContent = "Pedida. Cuando conteste, tu nodo tendrá su clave y podrás mandarle mensajes privados.";
+  } catch (e) {
+    $("tr-msg").className = "small err"; $("tr-msg").textContent = e.message;
+  }
+  setTimeout(() => { $("tr-key").disabled = !S.status?.connected; }, 30000);
 });
 $("tr-close").addEventListener("click", () => $("trace-dlg").close());
 $("trace-dlg").addEventListener("click", (e) => { if (e.target === $("trace-dlg")) $("trace-dlg").close(); });
@@ -980,6 +1009,8 @@ document.addEventListener("click", (e) => {
   if (tr) { M.map?.closePopup(); openTrace(+tr.dataset.trace); return; }
   const mp = e.target.closest("[data-map]");
   if (mp) { focusNode(+mp.dataset.map).catch(() => {}); return; }
+  const rs = e.target.closest("[data-resend]");
+  if (rs) { resend(+rs.dataset.resend, rs).catch(() => {}); return; }
   const rp = e.target.closest("[data-reply]");
   if (rp) { S.reply = S.msgs.find((m) => m.id === +rp.dataset.reply) || null; renderReply(); $("text").focus(); return; }
   if (e.target.id === "more") loadOlder().catch(() => {});

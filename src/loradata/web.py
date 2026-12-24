@@ -275,6 +275,16 @@ def create_app(cfg: AppConfig, store: Store, radio: Radio, background: bool = Tr
         except SendError as e:
             raise HTTPException(409, str(e)) from None
 
+    @app.post("/api/nodes/{num}/userinfo")
+    async def request_user_info(num: int):
+        """Pide al nodo su información (con su clave pública) para poder mandarle mensajes privados cifrados."""
+        if store.node(num) is None:
+            raise HTTPException(404, "Nodo desconocido")
+        try:
+            return await radio.request_user_info(num)
+        except SendError as e:
+            raise HTTPException(409, str(e)) from None
+
     @app.get("/api/nodes/{num}/traceroute")
     async def last_traceroute(num: int):
         return radio.last_trace(num)

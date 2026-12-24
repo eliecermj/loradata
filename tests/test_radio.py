@@ -669,3 +669,49 @@ def test_traceroute_failure_from_routing():
                                                           "routing": {"errorReason": "NO_RESPONSE"}}})
     t = radio.last_trace(PEER)
     assert t["status"] == "failed" and t["error"] == "NO_RESPONSE"
+
+ME_USER = {"id": "!a35c50e8", "longName": "Casa", "shortName": "CASA", "hwModel": "HELTEC_V4",
+           "publicKey": base64.b64encode(bytes(range(32))).decode(), "macaddr": "o1xQ6A=="}
+
+
+async def test_missing_public_key_requests_user_info_once():
+    from meshtastic.protobuf import mesh_pb2, portnums_pb2
+
+    radio, store, fake = make()
+    fake.nodesByNum = {ME: {"num": ME, "user": ME_USER}}
+    sent = []
+    fake.sendData = lambda data, **kw: sent.append((data, kw)) or NS(id=555)
+    radio.last_rx = time.time()
+    store.upsert_node(PEER, has_key=1)
+    a = await radio.send_text(f"dm:{PEER}", "Hola")
+    radio.handle_packet(routing_pkt(ME, a["packet_id"], "PKI_SEND_FAIL_PUBLIC_KEY"))
+    await asyncio.sleep(0.05)
+    m = store.outgoing(a["packet_id"], ME)
+    assert (m["status"], m["error"]) == ("failed", "PKI_SEND_FAIL_PUBLIC_KEY")
+    assert store.node(PEER)["has_key"] == 0                      # ya no dice que tiene su clave
+    assert len(sent) == 1
+    data, kw = sent[0]
+    assert kw["destinationId"] == PEER and kw["wantResponse"] is True and kw["channelIndex"] == 0
+    assert kw["portNum"] == portnums_pb2.PortNum.NODEINFO_APP
+    u = mesh_pb2.User.FromString(data)
+    assert (u.id, u.long_name, u.public_key) == ("!a35c50e8", "Casa", bytes(range(32)))
+    b = await radio.send_text(f"dm:{PEER}", "Hola otra vez")      # otro fallo enseguida: no se repite la petición
+    radio.handle_packet(routing_pkt(ME, b["packet_id"], "PKI_SEND_FAIL_PUBLIC_KEY"))
+    await asyncio.sleep(0.05)
+    assert len(sent) == 1
+    radio.handle_packet({"from": PEER, "to": ME, "id": 77, "decoded": {"portnum": "NODEINFO_APP", "user": {
+        "id": "!9ea1b070", "longName": "San Juan", "publicKey": "AAAA"}}})
+    assert store.node(PEER)["has_key"] == 1                      # contesta con su clave
+
+
+def test_user_info_api():
+    radio, store, fake = make()
+    fake.nodesByNum = {ME: {"num": ME, "user": ME_USER}}
+    sent = []
+    fake.sendData = lambda data, **kw: sent.append(kw) or NS(id=556)
+    radio.last_rx = time.time()
+    with TestClient(create_app(radio.cfg, store, radio, background=False)) as c:
+        assert c.post(f"/api/nodes/{PEER}/userinfo").json() == {"requested": True, "num": PEER}
+        assert sent[0]["destinationId"] == PEER and sent[0]["wantResponse"] is True
+        assert c.post(f"/api/nodes/{ME}/userinfo").status_code == 409
+        assert c.post("/api/nodes/42/userinfo").status_code == 404
